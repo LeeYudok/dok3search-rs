@@ -8,7 +8,7 @@ meta:
   name: dok3search
   description: 'Air-gapped document and code search monorepo (React frontend + Rust Cargo workspace)'
   owner: LeeYudok
-  updated: '2026-11-25'
+  updated: '2026-12-15'
   repo_url: 'https://github.com/LeeYudok/dok3search'
   tracker: github
   issue_tracker_url: 'https://github.com/LeeYudok/dok3search/issues'
@@ -16,6 +16,11 @@ meta:
 x-design_repo:
   name: dok3search-design
   repo_url: 'https://github.com/LeeYudok/dok3search-design'
+
+x-sibling_implementations:
+- name: dok3search-go
+  repo_url: 'https://github.com/LeeYudok/dok3search-go'
+  parity: 'Same REST contract; both must pass dok3search-design/conformance at the commit pinned by DOK3_CONFORMANCE_REF in .github/workflows/ci.yml'
 
 environments:
   local:
@@ -161,6 +166,7 @@ commands:
   checks:
     agents_yaml: scripts/check-agents-yaml.sh
     design_copy: 'python3 scripts/check-design-copy.py'
+    conformance: 'scripts/run-conformance.sh [../dok3search-design]'
   deploy:
     image_build: 'deploy/doksam/scripts/build-image.sh'
     smoke_container: 'deploy/doksam/scripts/smoke-container.sh'
@@ -171,6 +177,7 @@ commands:
 policies:
 - {id: agents_yaml_sync, rule: 'Update AGENTS.md and AGENTS.yaml together when components, paths, commands or env keys change; run scripts/check-agents-yaml.sh', source: AGENTS.md}
 - {id: design_repo_sync, rule: 'Update dok3search-design PR first when API/search/config contracts change, then sync frontend/src/samples/design/ and provenance.json and pass scripts/check-design-copy.py --source ../dok3search-design', source: AGENTS.md}
+- {id: implementation_parity, rule: 'Keep behaviour identical to dok3search-go: change dok3search-design/conformance cases first, then make both implementations pass and bump DOK3_CONFORMANCE_REF in both CI workflows', source: AGENTS.md}
 - {id: dependency_direction, rule: 'Keep dok3-domain free of external crate implementations; prevent dok3-parser from depending on dok3-index; route API and agent calls through dok3-search', source: AGENTS.md}
 - {id: airgap_no_external_navigation, rule: 'Render external Markdown URLs as non-clickable offline citations; only local documents, sections and bundled license files may navigate', source: AGENTS.md}
 - {id: auto_merge, rule: 'Require cross-agent review and required CI checks; the current conductor may immediately merge with --merge only when both pass; prohibit squash merges', source: AGENTS.md}

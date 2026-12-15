@@ -14,11 +14,11 @@ use dok3_core::Dok3Error;
 use dok3_domain::{
     AclScope, ChangeEvent, ChangeJournalPort, ChangeKind, ClassificationPort, CreateSourceRequest,
     DeleteSourceResponse, Document, DocumentClassification, DocumentId, DocumentMutationPort,
-    DocumentSection, DocumentStorePort, GenerationId, IndexJobListResponse, IndexJobMode,
-    IndexJobPort, IndexJobRecord, IndexJobState, Principal, ReaderState, RegisteredSource,
-    RevisionId, SearchPort, SearchRequest, SearchResponse, SearchSnapshotMeta, SectionId, Sequence,
-    SourceId, SourceKind, SourceListResponse, SourceRegistryPort, TriggerIndexJobRequest,
-    UpdateClassificationRequest, UpsertDocumentRequest,
+    DocumentSection, DocumentStorePort, FileBatchRequest, FileBatchResult, GenerationId,
+    IndexJobListResponse, IndexJobMode, IndexJobPort, IndexJobRecord, IndexJobState, Principal,
+    ReaderState, RegisteredSource, RevisionId, SearchPort, SearchRequest, SearchResponse,
+    SearchSnapshotMeta, SectionId, Sequence, SourceId, SourceKind, SourceListResponse,
+    SourceRegistryPort, TriggerIndexJobRequest, UpdateClassificationRequest, UpsertDocumentRequest,
 };
 use dok3_index::{SCHEMA_VERSION, TantivyIndex};
 use dok3_index_manager::{
@@ -348,6 +348,18 @@ impl SearchPort for ManagedSearchPort {
         let mut resp = lease.reader.search(principal, req)?;
         resp.snapshot = snapshot_meta_from_lease(&lease);
         Ok(resp)
+    }
+
+    fn lookup_files(
+        &self,
+        principal: &Principal,
+        req: &FileBatchRequest,
+    ) -> Result<FileBatchResult, Dok3Error> {
+        let lease = self
+            .access
+            .acquire()
+            .ok_or_else(|| Dok3Error::Index("no active search generation available".into()))?;
+        lease.reader.lookup_files(principal, req)
     }
 
     fn snapshot(&self) -> SearchSnapshotMeta {
@@ -2634,6 +2646,44 @@ mod tests {
             )
             .unwrap();
         assert_eq!(added.total_hits, 1);
+    }
+
+    #[test]
+    fn persistent_service_answers_batch_file_lookup() {
+        // Regression: ManagedSearchPort once fell back to an empty default, so
+        // POST /api/v1/files returned nothing in persistent mode.
+        let source_root = tempfile::tempdir().unwrap();
+        let data_root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(source_root.path().join("src")).unwrap();
+        fs::write(
+            source_root.path().join("src/UserService.java"),
+            "class UserService { boolean verifyUser(String id) { return true; } }\n",
+        )
+        .unwrap();
+
+        let (runtime, _) = PersistentRuntime::open(source_root.path(), data_root.path()).unwrap();
+        let result = runtime
+            .service()
+            .lookup_files(
+                &Principal::anonymous_public(),
+                &dok3_domain::FileBatchRequest {
+                    paths: vec![
+                        "src/UserService.java".to_string(),
+                        "src/Nope.java".to_string(),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(result.files.len(), 1, "{result:?}");
+        assert_eq!(result.files[0].path, "src/UserService.java");
+        assert!(
+            result.files[0]
+                .body
+                .as_deref()
+                .is_some_and(|b| b.contains("verifyUser"))
+        );
+        assert_eq!(result.unmatched, vec!["src/Nope.java".to_string()]);
     }
 
     #[test]

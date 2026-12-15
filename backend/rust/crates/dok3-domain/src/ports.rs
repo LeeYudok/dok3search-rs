@@ -29,14 +29,14 @@ pub trait SearchPort: Send + Sync {
     /// Batch lookup of source files by exact path/service id/name (code impact
     /// analysis contract). Returns an empty result when no selector keys are
     /// present. Implementations filter by the caller's effective ACL scope.
+    ///
+    /// Deliberately has no default body: a wrapper port that forgot to delegate
+    /// used to answer every lookup with an empty result in persistent mode.
     fn lookup_files(
         &self,
         principal: &Principal,
         req: &FileBatchRequest,
-    ) -> Result<FileBatchResult, Dok3Error> {
-        let _ = (principal, req);
-        Ok(FileBatchResult::default())
-    }
+    ) -> Result<FileBatchResult, Dok3Error>;
 }
 
 /// Original document bytes and safe download filename returned by [`DocumentStorePort::get_original`].

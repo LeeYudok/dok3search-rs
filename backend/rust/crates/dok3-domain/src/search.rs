@@ -852,16 +852,26 @@ fn classify_corpus(doc: &Document) -> CorpusSpec {
 }
 
 /// One matched file returned by a batch source-file lookup.
+///
+/// Field set is shared with dok3search-go (`dok3search-design/conformance`):
+/// `source` mirrors `source_id` for legacy `/api/files` callers, and `body` is
+/// omitted when the request sets `"body": false`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileLookupEntry {
+    pub document_id: DocumentId,
     pub source: String,
     pub source_id: SourceId,
     pub path: String,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub svcid: Option<String>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub body: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub language: String,
+    pub acl_scope: AclScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
 }
 
 /// Batch lookup of source files by exact relative path / service id / name.
@@ -871,7 +881,7 @@ pub struct FileLookupEntry {
 /// the matching documents' original bodies so callers can re-check reference
 /// candidates. Lookups are exact-match, ACL-scoped, and unordered with respect
 /// to `limit` (all matches up to a hard cap are returned).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileBatchRequest {
     #[serde(default)]
     pub source: Option<String>,
@@ -883,10 +893,26 @@ pub struct FileBatchRequest {
     pub svcids: Vec<String>,
     #[serde(default)]
     pub names: Vec<String>,
-    #[serde(default)]
+    /// Whether matched files carry their body. JSON name is `body` (default
+    /// `true`); `include_body` is accepted as an alias for older callers.
+    #[serde(rename = "body", alias = "include_body", default = "default_true")]
     pub include_body: bool,
     #[serde(default)]
     pub limit: Option<usize>,
+}
+
+impl Default for FileBatchRequest {
+    fn default() -> Self {
+        Self {
+            source: None,
+            source_id: None,
+            paths: Vec::new(),
+            svcids: Vec::new(),
+            names: Vec::new(),
+            include_body: true,
+            limit: None,
+        }
+    }
 }
 
 impl FileBatchRequest {
@@ -930,6 +956,19 @@ pub struct FileBatchResult {
     pub files: Vec<FileLookupEntry>,
     #[serde(default)]
     pub unmatched: Vec<String>,
+}
+
+impl FileBatchResult {
+    /// Puts matched files in the shared deterministic order: `(source_id, path)`
+    /// ascending. `unmatched` keeps request order (paths, then svcids, then names).
+    pub fn sort_files(&mut self) {
+        self.files.sort_by(|a, b| {
+            a.source_id
+                .as_str()
+                .cmp(b.source_id.as_str())
+                .then_with(|| a.path.cmp(&b.path))
+        });
+    }
 }
 
 /// Derives a screen/service ID from a file name using the same rule as the legacy
@@ -1001,4 +1040,19 @@ fn extract_package_version(doc: &Document, corpus_id: &str) -> Option<(String, S
         doc.version.clone()
     };
     Some((pkg.to_string(), version))
+}
+
+#[cfg(test)]
+mod file_batch_tests {
+    use super::FileBatchRequest;
+
+    #[test]
+    fn file_batch_request_body_defaults_true_and_accepts_alias() {
+        let parse = |raw: &str| serde_json::from_str::<FileBatchRequest>(raw).unwrap();
+        assert!(parse("{}").include_body);
+        assert!(!parse(r#"{"body": false}"#).include_body);
+        assert!(!parse(r#"{"include_body": false}"#).include_body);
+        assert!(parse(r#"{"include_body": true}"#).include_body);
+        assert!(FileBatchRequest::default().include_body);
+    }
 }

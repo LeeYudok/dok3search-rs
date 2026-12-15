@@ -298,9 +298,12 @@ impl TantivyIndex {
         }
 
         // Whole-identifier exact match (code impact analysis). The trimmed query is
-        // indexed as a single exact symbol term; because the `symbols` field stores
-        // each identifier as its own token (`verifyUser` -> `verifyuser`, `verify`,
-        // `user`), prefix/suffix variants do not collide. Fuzzy fallback and the
+        // matched as a single whole-identifier term. The text tokenizer emits each
+        // identifier both whole and split (`verifyUser` -> `verifyuser`, `verify`,
+        // `user`), so prefix/suffix variants (`preVerifyUser`, `verifyUserBackup`)
+        // never produce the whole `verifyuser` term. Definitions (`symbols`),
+        // references in the body (call sites) and titles all count, matching the
+        // conformance contract shared with dok3search-go. Fuzzy fallback and the
         // general free-text clause are skipped for this mode.
         if req.search_mode == SearchMode::Ident {
             let whole = req.query.trim();
@@ -313,13 +316,17 @@ impl TantivyIndex {
                     },
                 );
                 for t in analyzed.terms {
-                    clauses.push((
-                        Occur::Must,
-                        Box::new(TermQuery::new(
-                            Term::from_field_text(self.fields.symbols, &t),
-                            IndexRecordOption::WithFreqs,
-                        )),
-                    ));
+                    let per_field: Vec<Box<dyn Query>> =
+                        [self.fields.symbols, self.fields.body, self.fields.title]
+                            .into_iter()
+                            .map(|field| {
+                                Box::new(TermQuery::new(
+                                    Term::from_field_text(field, &t),
+                                    IndexRecordOption::WithFreqs,
+                                )) as Box<dyn Query>
+                            })
+                            .collect();
+                    clauses.push((Occur::Must, Box::new(BooleanQuery::union(per_field))));
                 }
             }
             if clauses.is_empty() {
@@ -1078,17 +1085,20 @@ impl SearchPort for TantivyIndex {
                 matched_names.insert(name.clone());
             }
 
-            let body = if req.include_body {
-                read_stored_str(&doc, self.fields.body).to_string()
-            } else {
-                String::new()
-            };
+            let body = req
+                .include_body
+                .then(|| read_stored_str(&doc, self.fields.body).to_string());
+            let source_id = read_stored_str(&doc, self.fields.source_id).to_string();
             result.files.push(FileLookupEntry {
-                source: read_stored_str(&doc, self.fields.source_id).to_string(),
-                source_id: SourceId::new(read_stored_str(&doc, self.fields.source_id)),
+                document_id: DocumentId::new(read_stored_str(&doc, self.fields.document_id)),
+                source: source_id.clone(),
+                source_id: SourceId::new(source_id),
                 path: path.clone(),
                 name,
                 svcid,
+                title: read_stored_str(&doc, self.fields.title).to_string(),
+                language: read_stored_str(&doc, self.fields.language).to_string(),
+                acl_scope: AclScope::from_str(read_stored_str(&doc, self.fields.acl_scope))?,
                 body,
             });
         }
@@ -1109,6 +1119,7 @@ impl SearchPort for TantivyIndex {
             }
         }
 
+        result.sort_files();
         Ok(result)
     }
 }

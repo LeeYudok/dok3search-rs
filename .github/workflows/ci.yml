@@ -13,6 +13,11 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # dok3search-design commit whose conformance/ suite this repository must pass.
+  # Bump it in the PR that changes behaviour covered by the suite (same pin in dok3search-go).
+  DOK3_CONFORMANCE_REF: 2238f6c080feec0effd545323eb15889ff3518cd
+
 jobs:
   rust-fmt:
     runs-on: ubuntu-latest
@@ -59,3 +64,28 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm --prefix frontend ci
       - run: npm --prefix frontend run build
+
+  conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: LeeYudok/dok3search-design
+          ref: ${{ env.DOK3_CONFORMANCE_REF }}
+          path: .conformance/design
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend/rust
+      - run: cargo build --manifest-path backend/rust/Cargo.toml -p dok3-server --locked
+      - run: >-
+          python3 .conformance/design/conformance/run.py --impl rust
+          --impl-version "${GITHUB_SHA::7}"
+          --server backend/rust/target/debug/dok3search
+          --repeat 5 --report .conformance/reports/rust.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conformance-rust
+          path: .conformance/reports/

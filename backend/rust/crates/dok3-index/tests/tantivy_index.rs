@@ -1020,6 +1020,91 @@ fn ident_mode_matches_whole_identifier_only() {
 }
 
 #[test]
+fn ident_mode_matches_call_sites_in_body() {
+    let index = TantivyIndex::create_in_ram(GenerationId::new("gen-ident-ref")).unwrap();
+    let public = Principal::anonymous_public();
+    index
+        .upsert_document(&code_doc("def", "verifyUser", "pt/A.java", "pt"))
+        .unwrap();
+    // Caller: the identifier appears only in the body, not as a symbol heading.
+    let mut caller = code_doc(
+        "caller",
+        "onLoginClick",
+        "pt/web/WSVC.AB_LOGIN_view.js",
+        "pt",
+    );
+    caller.body = "function onLoginClick(f) { return userService.verifyUser(f.id); }".to_string();
+    index.upsert_document(&caller).unwrap();
+    let mut variant = code_doc("variant", "legacy", "pt/L.java", "pt");
+    variant.body = "preVerifyUser(id); verifyUserBackup(id); verify user".to_string();
+    index.upsert_document(&variant).unwrap();
+    index.commit_and_reload(None).unwrap();
+
+    let resp = index
+        .search(
+            &public,
+            &SearchRequest {
+                query: "verifyUser".to_string(),
+                search_mode: dok3_domain::SearchMode::Ident,
+                ..SearchRequest::default()
+            },
+        )
+        .unwrap();
+    let mut ids: Vec<&str> = resp.hits.iter().map(|h| h.document_id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec!["caller", "def"],
+        "definition and call site, no variants"
+    );
+}
+
+#[test]
+fn lookup_files_matches_svcids_and_names_in_sorted_order() {
+    let index = TantivyIndex::create_in_ram(GenerationId::new("gen-files-svc")).unwrap();
+    let public = Principal::anonymous_public();
+    index
+        .upsert_document(&code_doc("v", "View", "pt/web/WSVC.AB_LOGIN_view.js", "pt"))
+        .unwrap();
+    index
+        .upsert_document(&code_doc("u2", "UtilB", "pt/b/util.js", "pt"))
+        .unwrap();
+    index
+        .upsert_document(&code_doc("u1", "UtilA", "pt/a/util.js", "pt"))
+        .unwrap();
+    index.commit_and_reload(None).unwrap();
+
+    let result = index
+        .lookup_files(
+            &public,
+            &dok3_domain::FileBatchRequest {
+                svcids: vec!["AB_LOGIN".to_string(), "ZZ_NONE".to_string()],
+                names: vec!["util.js".to_string()],
+                paths: vec!["util.js".to_string()],
+                include_body: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let paths: Vec<&str> = result.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "pt/a/util.js",
+            "pt/b/util.js",
+            "pt/web/WSVC.AB_LOGIN_view.js"
+        ]
+    );
+    assert_eq!(result.files[2].svcid.as_deref(), Some("AB_LOGIN"));
+    assert!(result.files.iter().all(|f| f.body.is_none()));
+    // A bare name in `paths` is not a path; unmatched keeps paths, svcids, names order.
+    assert_eq!(
+        result.unmatched,
+        vec!["util.js".to_string(), "ZZ_NONE".to_string()]
+    );
+}
+
+#[test]
 fn lookup_files_returns_bodies_by_exact_path_and_reports_unmatched() {
     let index = TantivyIndex::create_in_ram(GenerationId::new("gen-files")).unwrap();
     let public = Principal::anonymous_public();
@@ -1055,7 +1140,12 @@ fn lookup_files_returns_bodies_by_exact_path_and_reports_unmatched() {
     assert_eq!(hit.path, "pt/web/js/A.js");
     assert_eq!(hit.source_id.as_str(), "pt");
     assert_eq!(hit.name, "A.js");
-    assert!(hit.body.contains("Alpha"), "body must be returned");
+    assert!(
+        hit.body.as_deref().is_some_and(|b| b.contains("Alpha")),
+        "body must be returned"
+    );
+    assert_eq!(hit.document_id.as_str(), "a");
+    assert_eq!(hit.source, "pt");
     assert_eq!(
         result.unmatched,
         vec!["pt/web/js/missing.js".to_string()],

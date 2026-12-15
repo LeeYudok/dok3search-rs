@@ -21,6 +21,15 @@
 
 설계 사본의 원본 커밋과 파일별 SHA-256은 `frontend/src/samples/design/provenance.json`에 기록한다. 사본을 갱신한 뒤 `python3 scripts/check-design-copy.py --source ../dok3search-design`로 원본과 대조한다. 사본만 있는 환경에서는 `--source`를 빼고 무결성을 검사한다.
 
+## Go 구현(`dok3search-go`)과 동일 기능 유지
+
+같은 REST 계약을 순수 Go로 구현한 [`dok3search-go`](https://github.com/LeeYudok/dok3search-go)가 있다. 두 구현은 같은 기능을 유지한다.
+
+- 판정 기준은 `dok3search-design/conformance/`의 블랙박스 적합성 테스트다. 합성 코퍼스와 `cases.json`, Python 표준 라이브러리 실행기로 구성한다.
+- 이 저장소 CI의 `conformance` 작업은 `.github/workflows/ci.yml`의 `DOK3_CONFORMANCE_REF`에 고정한 design 커밋의 테스트를 실행한다. `dok3search-go` CI도 같은 값을 쓴다.
+- 동작을 바꿀 때는 design 저장소의 케이스를 먼저 고치고 머지한다. 그다음 두 구현 PR에서 `DOK3_CONFORMANCE_REF`를 새 커밋으로 올리고, 두 구현 모두 통과시킨다.
+- 로컬 실행: `scripts/run-conformance.sh [../dok3search-design]`. 두 구현 비교 보고서는 `python3 ../dok3search-design/conformance/compare.py <rust.json> <go.json>`로 만든다.
+
 ## 디렉터리 구조
 
 - `frontend/` — React + TypeScript + Vite 웹 UI (로컬 폰트·샘플 데이터 포함, 외부 CDN 미사용, 개발 프록시 `/api`·`/health`, 문서 분류 편집 및 `/admin` 운영 관리 화면 포함). Markdown의 외부 URL은 클릭 가능한 링크로 렌더하지 않고 폐쇄망에서 열 수 없는 출처로 표시한다.
@@ -93,7 +102,7 @@ dok3search를 단일 노드 doksam Kubernetes에 재현 가능하게 배포하�
 - `GET /api/v1/auth/me`: 현재 요청의 인증 주체(`subject`, `allowed_scopes`, `is_admin`) 조회.
 - `GET /api/v1/documents/{id}/original`: ACL 및 SHA-256 무결성 검증 후 `application/octet-stream` 첨부 내려받기.
 - `POST /api/v1/search/analyze`: 활성 분석기 프로파일 토큰·n-gram·정규화 질의어 반환(`/admin/analyzers`).
-- `POST /api/v1/files`: 출처와 정확 상대경로(선택: `svcids`·`names`)로 원문을 한 번에 조회한다(`source`/`source_id` + `paths`/`svcids`/`names` + `body`). 코드 영향도 분석용이며, 경로·서비스 ID·파일명은 인덱스의 비분석 `path_exact` 필드와 정확 일치로 매칭하고 ACL 적용 후 `files`/`unmatched`로 나눠 반환한다(경로는 10,000건 상한).
+- `POST /api/v1/files`: 출처와 정확 상대경로(선택: `svcids`·`names`)로 원문을 한 번에 조회한다(`source`/`source_id` + `paths`/`svcids`/`names` + `body`, `body` 기본 `true`·별칭 `include_body`). 코드 영향도 분석용이며, `paths`는 정확 상대경로, `svcids`는 파일명에서 얻은 서비스 ID, `names`는 정확 파일명과 일치시킨다. ACL 적용 후 `files`(`(source_id, path)` 오름차순)와 `unmatched`(`paths`→`svcids`→`names` 요청 순)로 나눠 반환한다(10,000건 상한). 계약 원본은 `dok3search-design/conformance/README.md`다.
 - `GET/POST /api/v1/sources`, `DELETE /api/v1/sources/{id}`: 로컬 디렉터리(`local_dir`)·SQLite(`sqlite`)·PostgreSQL(`postgres`)·MySQL/MariaDB(`mysql`, `dsn_env` 환경변수 이름만 저장, `source_cursors.json` 증분 커서·tombstone) Source 등록·목록 조회·삭제 (`local-markdown` 삭제 금지, Source 삭제 시 디스크 원본·DB 파일 불변, 관리자 가드 적용).
 - `GET /api/v1/corpora`: 현재 접근 권한(ACL)으로 열람 가능한 코퍼스별 문서 수·툴체인·패키지 버전·라이선스·출처 카탈로그 공개 조회(관리자 권한 불필요).
 - `GET /api/v1/search/recommendations`: 현재 접근 권한(ACL)으로 열람 가능한 코퍼스·카테고리·접두어 기반 추천 검색어 목록 공개 조회(`q`, `category`, `limit`).
@@ -117,7 +126,8 @@ dok3search를 단일 노드 doksam Kubernetes에 재현 가능하게 배포하�
 - `rustdoc`(`std` + 사용 크레이트)·`rustc --explain` 변환: `python3 scripts/import-rustdoc-and-errors.py --output-root frontend/src/samples`
 - `kordoc` 소스 코퍼스 반입: `python3 scripts/import-kordoc-source.py --source <kordoc-dir> --output frontend/src/samples/kordoc`
 - Rust 서버 실행: `cargo run --manifest-path backend/rust/Cargo.toml -p dok3-server`
-- CI: `.github/workflows/ci.yml` 가 PR 의 `rust-fmt`, `rust-clippy`, `rust-test`, `frontend-build` 를 필수 검사로 실행한다.
+- CI: `.github/workflows/ci.yml` 가 PR 의 `rust-fmt`, `rust-clippy`, `rust-test`, `frontend-build` 를 필수 검사로 실행하고, `conformance` 작업으로 `dok3search-design` 공통 적합성 테스트를 실행한다.
+- 공통 적합성 테스트(rs·go 동일 기능 검증): `scripts/run-conformance.sh [../dok3search-design]`
 - Rust 정적/테스트 검증:
   - `cargo fmt --manifest-path backend/rust/Cargo.toml --all -- --check`
   - `cargo clippy --manifest-path backend/rust/Cargo.toml --workspace --all-targets -- -D warnings`
