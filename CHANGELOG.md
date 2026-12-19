@@ -5,6 +5,8 @@
 ## [Unreleased]
 
 ### 추가
+- 로컬 디렉터리 소스 등록에 `extra_extensions` 선택 필드 추가 — 서비스 정의 XML 처럼 기본 확장자 밖의 형식을 소스별로 색인 (#183)
+- 영속 서버 일괄 원문 조회(`POST /api/v1/files`)를 활성 색인에 연결하고 정확 식별자 모드를 본문 전체 토큰으로 확장 (#178, 닫힌 PR #182 의 커밋)
 - GitHub Actions PR 필수 검사(`rust-fmt`, `rust-clippy`, `rust-test`, `frontend-build`) 추가 (#47)
 - `P0-3` 인메모리 검색 서비스(`dok3-search`), Axum REST API 및 보안 헤더·정적 SPA 호스팅(`dok3-api`·`dok3-server`), React REST API 클라이언트 연동 및 로컬 폴백 구성 (#11)
 - `P0-2` `dok3-core` 오류·설정(`Dok3Error`, `ServerConfig`) 및 `dok3-domain` 도메인 계약 DTO·기본 거부 ACL·Port 트레이트·계약 테스트 추가 (#10)
