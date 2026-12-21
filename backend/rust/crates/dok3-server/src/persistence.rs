@@ -14,11 +14,11 @@ use dok3_core::Dok3Error;
 use dok3_domain::{
     AclScope, ChangeEvent, ChangeJournalPort, ChangeKind, ClassificationPort, CreateSourceRequest,
     DeleteSourceResponse, Document, DocumentClassification, DocumentId, DocumentMutationPort,
-    DocumentSection, DocumentStorePort, GenerationId, IndexJobListResponse, IndexJobMode,
-    IndexJobPort, IndexJobRecord, IndexJobState, Principal, ReaderState, RegisteredSource,
-    RevisionId, SearchPort, SearchRequest, SearchResponse, SearchSnapshotMeta, SectionId, Sequence,
-    SourceId, SourceKind, SourceListResponse, SourceRegistryPort, TriggerIndexJobRequest,
-    UpdateClassificationRequest, UpsertDocumentRequest,
+    DocumentSection, DocumentStorePort, FileBatchRequest, FileBatchResult, GenerationId,
+    IndexJobListResponse, IndexJobMode, IndexJobPort, IndexJobRecord, IndexJobState, Principal,
+    ReaderState, RegisteredSource, RevisionId, SearchPort, SearchRequest, SearchResponse,
+    SearchSnapshotMeta, SectionId, Sequence, SourceId, SourceKind, SourceListResponse,
+    SourceRegistryPort, TriggerIndexJobRequest, UpdateClassificationRequest, UpsertDocumentRequest,
 };
 use dok3_index::{SCHEMA_VERSION, TantivyIndex};
 use dok3_index_manager::{
@@ -348,6 +348,18 @@ impl SearchPort for ManagedSearchPort {
         let mut resp = lease.reader.search(principal, req)?;
         resp.snapshot = snapshot_meta_from_lease(&lease);
         Ok(resp)
+    }
+
+    fn lookup_files(
+        &self,
+        principal: &Principal,
+        req: &FileBatchRequest,
+    ) -> Result<FileBatchResult, Dok3Error> {
+        let lease = self
+            .access
+            .acquire()
+            .ok_or_else(|| Dok3Error::Index("no active search generation available".into()))?;
+        lease.reader.lookup_files(principal, req)
     }
 
     fn snapshot(&self) -> SearchSnapshotMeta {
@@ -2354,6 +2366,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn persistent_files_api_returns_body_and_missing_path() {
+        let source_root = tempfile::tempdir().unwrap();
+        let data_root = tempfile::tempdir().unwrap();
+        let body = "function verifyUser() {}\n";
+        fs::write(source_root.path().join("match.js"), body).unwrap();
+        let (app, _) = build_persistent_app(source_root.path(), data_root.path());
+        let response = app
+            .oneshot(
+                Request::post("/api/v1/files")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"source_id":"local-markdown","paths":["match.js","missing.js"],"body":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: FileBatchResult = json(response).await;
+        assert_eq!(result.files.len(), 1);
+        assert_eq!(result.files[0].path, "match.js");
+        assert_eq!(result.files[0].body, body);
+        assert_eq!(result.unmatched, ["missing.js"]);
+    }
+
+    #[tokio::test]
     async fn cold_start_warm_restart_and_incremental_updates_use_persistent_generations() {
         let source_root = tempfile::tempdir().unwrap();
         let data_root = tempfile::tempdir().unwrap();
@@ -3716,6 +3754,7 @@ mod tests {
                 kind: dok3_domain::SourceKind::LocalDir,
                 sqlite: None,
                 relational: None,
+                extra_extensions: Vec::new(),
             })
             .unwrap();
         assert_eq!(team_src.source_id, "team-notes");
@@ -3734,6 +3773,7 @@ mod tests {
                 kind: dok3_domain::SourceKind::LocalDir,
                 sqlite: None,
                 relational: None,
+                extra_extensions: Vec::new(),
             }),
             Err(Dok3Error::InvalidInput(_))
         ));
@@ -3747,6 +3787,7 @@ mod tests {
                 kind: dok3_domain::SourceKind::LocalDir,
                 sqlite: None,
                 relational: None,
+                extra_extensions: Vec::new(),
             }),
             Err(Dok3Error::InvalidInput(_))
         ));
@@ -3841,6 +3882,7 @@ mod tests {
                 kind: dok3_domain::SourceKind::LocalDir,
                 sqlite: None,
                 relational: None,
+                extra_extensions: Vec::new(),
             })
             .unwrap();
         fs::remove_dir_all(broken_dir.path()).unwrap();
@@ -3940,6 +3982,7 @@ mod tests {
                 kind: dok3_domain::SourceKind::LocalDir,
                 sqlite: None,
                 relational: None,
+                extra_extensions: Vec::new(),
             })
             .unwrap();
         runtime
@@ -3952,6 +3995,7 @@ mod tests {
                 kind: dok3_domain::SourceKind::LocalDir,
                 sqlite: None,
                 relational: None,
+                extra_extensions: Vec::new(),
             })
             .unwrap();
 
@@ -4070,6 +4114,7 @@ mod tests {
                 kind: dok3_domain::SourceKind::LocalDir,
                 sqlite: None,
                 relational: None,
+                extra_extensions: Vec::new(),
             })
             .unwrap_err();
         assert!(matches!(err, Dok3Error::Storage(_)));
@@ -4104,6 +4149,7 @@ mod tests {
                 kind: dok3_domain::SourceKind::LocalDir,
                 sqlite: None,
                 relational: None,
+                extra_extensions: Vec::new(),
             })
             .unwrap();
         assert_eq!(registered.source_id, "team-notes");
@@ -4122,6 +4168,7 @@ mod tests {
                     kind: dok3_domain::SourceKind::LocalDir,
                     sqlite: None,
                     relational: None,
+                    extra_extensions: Vec::new(),
                 },
                 || Err("simulated post-activation failure".to_string()),
             )
@@ -4161,6 +4208,7 @@ mod tests {
                 kind: dok3_domain::SourceKind::LocalDir,
                 sqlite: None,
                 relational: None,
+                extra_extensions: Vec::new(),
             })
             .unwrap();
         assert_eq!(retried.document_count, 1);
@@ -4273,6 +4321,7 @@ mod tests {
             relational: None,
             default_category: None,
             default_tag: None,
+            extra_extensions: Vec::new(),
         }
     }
 
@@ -4581,5 +4630,87 @@ mod tests {
             )
             .unwrap();
         assert_eq!(init_hit.total_hits, 1);
+    }
+
+    #[test]
+    fn extra_extensions_index_xml_across_rescan_and_restart() {
+        let env_dir = tempfile::tempdir().unwrap();
+        let code_dir = tempfile::tempdir().unwrap();
+        let data_root = tempfile::tempdir().unwrap();
+        fs::write(env_dir.path().join("env-a.md"), "# Env\n\nenvtoken body\n").unwrap();
+        fs::create_dir_all(code_dir.path().join("service")).unwrap();
+        fs::write(
+            code_dir.path().join("service/WSVC.DEMO_01.xml"),
+            "<service><id>DEMO_01</id><ref>xmlonlytoken</ref></service>\n",
+        )
+        .unwrap();
+        fs::write(code_dir.path().join("theme.css"), "body { color: black }\n").unwrap();
+        fs::write(code_dir.path().join("app.js"), "const jsonlytoken = 1;\n").unwrap();
+
+        let request = |source_id: &str, extra: &[&str]| CreateSourceRequest {
+            source_id: source_id.to_string(),
+            label: source_id.to_string(),
+            path: code_dir.path().to_string_lossy().into_owned(),
+            default_category: Some("code".to_string()),
+            default_tag: None,
+            kind: dok3_domain::SourceKind::LocalDir,
+            sqlite: None,
+            relational: None,
+            extra_extensions: extra.iter().map(|e| (*e).to_string()).collect(),
+        };
+        let public = Principal::anonymous_public();
+        let hits = |runtime: &PersistentRuntime, q: &str| {
+            runtime
+                .service()
+                .search(
+                    &public,
+                    &SearchRequest {
+                        query: q.to_string(),
+                        ..SearchRequest::default()
+                    },
+                )
+                .unwrap()
+                .total_hits
+        };
+
+        let (runtime, _) = PersistentRuntime::open(env_dir.path(), data_root.path()).unwrap();
+        // Extensions without a parser, or not a plain extension, are rejected up front.
+        for bad in [&["css"][..], &["../xml"][..], &[""][..]] {
+            assert!(matches!(
+                runtime.register_source(&request("code", bad)),
+                Err(Dok3Error::InvalidInput(_))
+            ));
+        }
+        // Normalised: leading dot and case dropped, duplicates and defaults ignored.
+        let src = runtime
+            .register_source(&request("code", &[".XML", "xml", "js"]))
+            .unwrap();
+        assert_eq!(src.extra_extensions, vec!["xml".to_string()]);
+        assert_eq!(src.document_count, 2, "xml + js, css skipped");
+        assert_eq!(hits(&runtime, "xmlonlytoken"), 1);
+        assert_eq!(hits(&runtime, "jsonlytoken"), 1);
+
+        // A rescan keeps the extra extension (source_config_for).
+        fs::write(
+            code_dir.path().join("service/WSVC.DEMO_02.xml"),
+            "<service><id>DEMO_02</id><ref>secondxmltoken</ref></service>\n",
+        )
+        .unwrap();
+        runtime.refresh().unwrap();
+        assert_eq!(hits(&runtime, "secondxmltoken"), 1);
+        drop(runtime);
+
+        // The extension list is persisted in sources.json and survives a restart.
+        let (runtime, _) = PersistentRuntime::open(env_dir.path(), data_root.path()).unwrap();
+        let listed = runtime.list_sources().unwrap();
+        let code = listed
+            .sources
+            .iter()
+            .find(|s| s.source_id == "code")
+            .unwrap();
+        assert_eq!(code.extra_extensions, vec!["xml".to_string()]);
+        runtime.refresh().unwrap();
+        assert_eq!(hits(&runtime, "xmlonlytoken"), 1);
+        assert_eq!(hits(&runtime, "secondxmltoken"), 1);
     }
 }

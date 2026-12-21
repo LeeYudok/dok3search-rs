@@ -980,6 +980,7 @@ impl StubSources {
                 last_synced_at_ms: Some(110),
                 document_count: 2,
                 last_error: None,
+                extra_extensions: Vec::new(),
             }]),
         }
     }
@@ -1033,6 +1034,7 @@ impl SourceRegistryPort for StubSources {
             last_synced_at_ms: Some(210),
             document_count: 1,
             last_error: None,
+            extra_extensions: Vec::new(),
         };
         guard.push(entry.clone());
         Ok(entry)

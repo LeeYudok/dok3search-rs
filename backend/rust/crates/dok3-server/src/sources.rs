@@ -5,15 +5,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use dok3_connectors::{
-    DEFAULT_SQLITE_BATCH_LIMIT, DbDialect, LocalFileConnector, RelationalSourceAdapter,
-    RelationalSourceConfig, SourceConfig, SqliteColumnMapping, SqliteCursor, SqliteCursorMode,
-    SqliteSourceAdapter, SqliteSourceConfig, TombstoneStrategy,
+    DEFAULT_DOCUMENT_EXTENSIONS, DEFAULT_SQLITE_BATCH_LIMIT, DbDialect, LocalFileConnector,
+    RelationalSourceAdapter, RelationalSourceConfig, SourceConfig, SqliteColumnMapping,
+    SqliteCursor, SqliteCursorMode, SqliteSourceAdapter, SqliteSourceConfig, TombstoneStrategy,
 };
 use dok3_core::Dok3Error;
 use dok3_domain::{
     CreateSourceRequest, RegisteredSource, RelationalSourceOptions, SourceId, SourceKind,
     SqliteCursorKind, TombstoneMode, validate_classification_category, validate_source_id_slug,
 };
+use dok3_parser::ParserRegistry;
 use serde::{Deserialize, Serialize};
 
 use crate::persistence::{atomic_write_bytes, now_ms};
@@ -180,6 +181,7 @@ impl SourceRegistry {
                     last_synced_at_ms: None,
                     document_count: 0,
                     last_error: None,
+                    extra_extensions: Vec::new(),
                 },
             );
             dirty = true;
@@ -290,6 +292,12 @@ impl SourceRegistry {
             }
             _ => fallback_tag.to_string(),
         };
+        let extra_extensions = normalize_extra_extensions(&req.extra_extensions)?;
+        if !extra_extensions.is_empty() && req.kind != SourceKind::LocalDir {
+            return Err(Dok3Error::InvalidInput(
+                "extra_extensions are only allowed for kind 'local_dir'".to_string(),
+            ));
+        }
 
         if matches!(req.kind, SourceKind::Postgres | SourceKind::Mysql) {
             return self.validate_new_relational_source(
@@ -347,6 +355,8 @@ impl SourceRegistry {
         );
         cfg.category = default_category.clone();
         cfg.default_tag = default_tag.clone();
+        cfg.allowed_extensions
+            .extend(extra_extensions.iter().cloned());
         let connector = LocalFileConnector::new(cfg)?;
         let _ = connector.scan()?;
 
@@ -359,6 +369,7 @@ impl SourceRegistry {
             relational: None,
             default_category,
             default_tag,
+            extra_extensions,
             managed_by_env: false,
             created_at_ms: now_ms(),
             last_synced_at_ms: None,
@@ -420,6 +431,7 @@ impl SourceRegistry {
             last_synced_at_ms: None,
             document_count: 0,
             last_error: None,
+            extra_extensions: Vec::new(),
         };
         let probe = sqlite_adapter_for(&entry, Some(1))?;
         probe.collect(None)?;
@@ -683,7 +695,44 @@ pub(crate) fn source_config_for(entry: &RegisteredSource) -> SourceConfig {
     );
     cfg.category = entry.default_category.clone();
     cfg.default_tag = entry.default_tag.clone();
+    cfg.allowed_extensions
+        .extend(entry.extra_extensions.iter().cloned());
     cfg
+}
+
+/// Maximum number of extra extensions a single source may request.
+const MAX_EXTRA_EXTENSIONS: usize = 16;
+
+/// Validates `extra_extensions`: lower-cases, strips a leading dot, drops duplicates and
+/// defaults, and rejects anything without a registered parser (e.g. `css`) so a source
+/// cannot silently scan files that would only fail to parse.
+pub(crate) fn normalize_extra_extensions(raw: &[String]) -> Result<Vec<String>, Dok3Error> {
+    if raw.len() > MAX_EXTRA_EXTENSIONS {
+        return Err(Dok3Error::InvalidInput(format!(
+            "extra_extensions accepts at most {MAX_EXTRA_EXTENSIONS} entries"
+        )));
+    }
+    let registry = ParserRegistry::with_defaults();
+    let mut out: Vec<String> = Vec::new();
+    for item in raw {
+        let ext = item.trim().trim_start_matches('.').to_ascii_lowercase();
+        if ext.is_empty() || ext.len() > 16 || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(Dok3Error::InvalidInput(format!(
+                "invalid extra extension '{}'",
+                item.trim()
+            )));
+        }
+        if DEFAULT_DOCUMENT_EXTENSIONS.contains(&ext.as_str()) || out.contains(&ext) {
+            continue;
+        }
+        if !registry.supports("", &format!("file.{ext}")) {
+            return Err(Dok3Error::InvalidInput(format!(
+                "extra extension '{ext}' has no registered parser"
+            )));
+        }
+        out.push(ext);
+    }
+    Ok(out)
 }
 
 fn canonical_or_raw(path: &Path) -> String {
@@ -872,6 +921,7 @@ impl SourceRegistry {
             last_synced_at_ms: None,
             document_count: 0,
             last_error: None,
+            extra_extensions: Vec::new(),
         };
         let (mut probe_cfg, dsn) = relational_source_config_for(&candidate)?;
         probe_cfg.batch_limit = 1;
@@ -922,6 +972,7 @@ mod tests {
                 kind: dok3_domain::SourceKind::LocalDir,
                 sqlite: None,
                 relational: None,
+                extra_extensions: Vec::new(),
             }),
             Err(Dok3Error::InvalidInput(_))
         ));
@@ -941,6 +992,7 @@ mod tests {
                 kind: dok3_domain::SourceKind::LocalDir,
                 sqlite: None,
                 relational: None,
+                extra_extensions: Vec::new(),
             }),
             Err(Dok3Error::InvalidInput(_))
         ));
@@ -967,6 +1019,7 @@ mod tests {
                             kind: dok3_domain::SourceKind::LocalDir,
                             sqlite: None,
                             relational: None,
+                            extra_extensions: Vec::new(),
                         }),
                         Err(Dok3Error::InvalidInput(_))
                     ),
@@ -985,6 +1038,7 @@ mod tests {
                 kind: dok3_domain::SourceKind::LocalDir,
                 sqlite: None,
                 relational: None,
+                extra_extensions: Vec::new(),
             })
             .unwrap();
         reg.insert_source(validated).unwrap();
