@@ -1066,17 +1066,20 @@ impl SearchPort for TantivyIndex {
                 matched_names.insert(name.clone());
             }
 
-            let body = if req.include_body {
-                read_stored_str(&doc, self.fields.body).to_string()
-            } else {
-                String::new()
-            };
+            let body = req
+                .include_body
+                .then(|| read_stored_str(&doc, self.fields.body).to_string());
+            let source_id = read_stored_str(&doc, self.fields.source_id).to_string();
             result.files.push(FileLookupEntry {
-                source: read_stored_str(&doc, self.fields.source_id).to_string(),
-                source_id: SourceId::new(read_stored_str(&doc, self.fields.source_id)),
+                document_id: DocumentId::new(read_stored_str(&doc, self.fields.document_id)),
+                source: source_id.clone(),
+                source_id: SourceId::new(source_id),
                 path: path.clone(),
                 name,
                 svcid,
+                title: read_stored_str(&doc, self.fields.title).to_string(),
+                language: read_stored_str(&doc, self.fields.language).to_string(),
+                acl_scope: AclScope::from_str(read_stored_str(&doc, self.fields.acl_scope))?,
                 body,
             });
         }
@@ -1097,6 +1100,7 @@ impl SearchPort for TantivyIndex {
             }
         }
 
+        result.sort_files();
         Ok(result)
     }
 }

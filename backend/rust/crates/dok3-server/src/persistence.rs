@@ -2387,7 +2387,7 @@ mod tests {
         let result: FileBatchResult = json(response).await;
         assert_eq!(result.files.len(), 1);
         assert_eq!(result.files[0].path, "match.js");
-        assert_eq!(result.files[0].body, body);
+        assert_eq!(result.files[0].body.as_deref(), Some(body));
         assert_eq!(result.unmatched, ["missing.js"]);
     }
 
@@ -2672,6 +2672,45 @@ mod tests {
             )
             .unwrap();
         assert_eq!(added.total_hits, 1);
+    }
+
+    #[test]
+    fn persistent_service_answers_batch_file_lookup() {
+        // Regression: ManagedSearchPort once fell back to an empty default, so
+        // POST /api/v1/files returned nothing in persistent mode.
+        let source_root = tempfile::tempdir().unwrap();
+        let data_root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(source_root.path().join("src")).unwrap();
+        fs::write(
+            source_root.path().join("src/UserService.java"),
+            "class UserService { boolean verifyUser(String id) { return true; } }\n",
+        )
+        .unwrap();
+
+        let (runtime, _) = PersistentRuntime::open(source_root.path(), data_root.path()).unwrap();
+        let result = runtime
+            .service()
+            .lookup_files(
+                &Principal::anonymous_public(),
+                &dok3_domain::FileBatchRequest {
+                    paths: vec![
+                        "src/UserService.java".to_string(),
+                        "src/Nope.java".to_string(),
+                    ],
+                    include_body: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(result.files.len(), 1, "{result:?}");
+        assert_eq!(result.files[0].path, "src/UserService.java");
+        assert!(
+            result.files[0]
+                .body
+                .as_deref()
+                .is_some_and(|b| b.contains("verifyUser"))
+        );
+        assert_eq!(result.unmatched, vec!["src/Nope.java".to_string()]);
     }
 
     #[test]

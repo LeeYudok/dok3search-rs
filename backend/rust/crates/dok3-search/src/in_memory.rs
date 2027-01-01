@@ -10,10 +10,11 @@ use dok3_analyzer::{
 use dok3_core::Dok3Error;
 use dok3_domain::{
     AclScope, CategoryCount, CorpusCatalogEntry, Document, DocumentDetail, DocumentFormatLinks,
-    DocumentId, DocumentStorePort, FacetCount, GenerationId, Principal, ReaderState,
-    RecommendedTerm, SearchHit, SearchMode, SearchPort, SearchRequest, SearchResponse,
-    SearchSnapshotMeta, SearchSort, SectionCitation, SectionReadRequest, SectionReadResponse,
-    SectionSummary, Sequence, TopicCount, build_corpus_catalog, build_recommended_terms,
+    DocumentId, DocumentStorePort, FacetCount, FileBatchRequest, FileBatchResult, FileLookupEntry,
+    GenerationId, Principal, ReaderState, RecommendedTerm, SearchHit, SearchMode, SearchPort,
+    SearchRequest, SearchResponse, SearchSnapshotMeta, SearchSort, SectionCitation,
+    SectionReadRequest, SectionReadResponse, SectionSummary, Sequence, TopicCount,
+    build_corpus_catalog, build_recommended_terms, document_path_of, svcid_of,
 };
 
 use crate::seed::load_seed_dataset;
@@ -130,6 +131,84 @@ impl InMemorySearchRepository {
 }
 
 impl SearchPort for InMemorySearchRepository {
+    fn lookup_files(
+        &self,
+        principal: &Principal,
+        req: &FileBatchRequest,
+    ) -> Result<FileBatchResult, Dok3Error> {
+        let effective_scopes = principal.effective_scopes(None);
+        let source_key = req
+            .source_id
+            .as_ref()
+            .map(|s| s.as_str().trim().to_string())
+            .or_else(|| req.source.as_deref().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty());
+        let cap = req.limit.unwrap_or(10_000);
+        let mut result = FileBatchResult::default();
+        let mut matched_keys: HashSet<&str> = HashSet::new();
+        for doc in &self.documents {
+            if result.files.len() >= cap {
+                break;
+            }
+            if !effective_scopes.contains(&doc.acl_scope) {
+                continue;
+            }
+            if source_key
+                .as_deref()
+                .is_some_and(|key| doc.source_id.as_str() != key)
+            {
+                continue;
+            }
+            let path = document_path_of(doc);
+            let name = path.rsplit('/').next().unwrap_or(path.as_str()).to_string();
+            let svcid = svcid_of(&name);
+            let mut hit = false;
+            for p in &req.paths {
+                if *p == path {
+                    matched_keys.insert(p.as_str());
+                    hit = true;
+                }
+            }
+            for s in &req.svcids {
+                if svcid.as_deref() == Some(s.as_str()) {
+                    matched_keys.insert(s.as_str());
+                    hit = true;
+                }
+            }
+            for n in &req.names {
+                if *n == name {
+                    matched_keys.insert(n.as_str());
+                    hit = true;
+                }
+            }
+            if !hit {
+                continue;
+            }
+            result.files.push(FileLookupEntry {
+                document_id: doc.id.clone(),
+                source: doc.source_id.as_str().to_string(),
+                source_id: doc.source_id.clone(),
+                path,
+                name,
+                svcid,
+                title: doc.title.clone(),
+                language: doc.language.clone(),
+                acl_scope: doc.acl_scope.clone(),
+                body: req.include_body.then(|| doc.body.clone()),
+            });
+        }
+        result.unmatched = req
+            .paths
+            .iter()
+            .chain(req.svcids.iter())
+            .chain(req.names.iter())
+            .filter(|k| !matched_keys.contains(k.as_str()))
+            .cloned()
+            .collect();
+        result.sort_files();
+        Ok(result)
+    }
+
     fn search(
         &self,
         principal: &Principal,
@@ -203,12 +282,24 @@ impl SearchPort for InMemorySearchRepository {
             }
 
             if req.search_mode == SearchMode::Ident && !query_trimmed.is_empty() {
-                // Whole-identifier exact match against indexed symbol headings.
+                // Whole-identifier exact match against symbol headings, title and
+                // body (definitions and call sites), same as the Tantivy port.
                 let whole = query_lower.trim();
-                let matched_symbol = doc.sections.iter().any(|s| {
-                    let heading = s.heading.trim().to_lowercase();
-                    heading == whole || heading.ends_with(&format!(" {whole}"))
-                });
+                let has_whole = |text: &str| {
+                    dok3_analyzer::analyze_text(
+                        text,
+                        dok3_analyzer::AnalyzeOptions {
+                            split_identifiers: false,
+                            char_ngrams: false,
+                        },
+                    )
+                    .terms
+                    .iter()
+                    .any(|t| t == whole)
+                };
+                let matched_symbol = has_whole(&doc.title)
+                    || doc.sections.iter().any(|s| has_whole(&s.heading))
+                    || has_whole(&doc.body);
                 if matched_symbol {
                     matched.push(ScoredDoc {
                         idx,
