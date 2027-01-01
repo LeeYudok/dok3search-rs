@@ -881,7 +881,7 @@ pub struct FileLookupEntry {
 /// the matching documents' original bodies so callers can re-check reference
 /// candidates. Lookups are exact-match, ACL-scoped, and unordered with respect
 /// to `limit` (all matches up to a hard cap are returned).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileBatchRequest {
     #[serde(default)]
     pub source: Option<String>,
@@ -893,26 +893,13 @@ pub struct FileBatchRequest {
     pub svcids: Vec<String>,
     #[serde(default)]
     pub names: Vec<String>,
-    /// Whether matched files carry their body. JSON name is `body` (default
-    /// `true`); `include_body` is accepted as an alias for older callers.
-    #[serde(rename = "body", alias = "include_body", default = "default_true")]
+    /// Whether matched files carry their body. JSON name is `include_body`
+    /// with `body` accepted as an alias; both default to `false`, as in
+    /// dok3search-go.
+    #[serde(default, alias = "body")]
     pub include_body: bool,
     #[serde(default)]
     pub limit: Option<usize>,
-}
-
-impl Default for FileBatchRequest {
-    fn default() -> Self {
-        Self {
-            source: None,
-            source_id: None,
-            paths: Vec::new(),
-            svcids: Vec::new(),
-            names: Vec::new(),
-            include_body: true,
-            limit: None,
-        }
-    }
 }
 
 impl FileBatchRequest {
@@ -1047,12 +1034,12 @@ mod file_batch_tests {
     use super::FileBatchRequest;
 
     #[test]
-    fn file_batch_request_body_defaults_true_and_accepts_alias() {
+    fn file_batch_request_body_defaults_false_and_accepts_alias() {
         let parse = |raw: &str| serde_json::from_str::<FileBatchRequest>(raw).unwrap();
-        assert!(parse("{}").include_body);
-        assert!(!parse(r#"{"body": false}"#).include_body);
+        assert!(!parse("{}").include_body);
+        assert!(parse(r#"{"body": true}"#).include_body);
         assert!(!parse(r#"{"include_body": false}"#).include_body);
         assert!(parse(r#"{"include_body": true}"#).include_body);
-        assert!(FileBatchRequest::default().include_body);
+        assert!(!FileBatchRequest::default().include_body);
     }
 }

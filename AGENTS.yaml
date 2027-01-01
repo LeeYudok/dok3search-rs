@@ -8,10 +8,10 @@ meta:
   name: dok3search
   description: 'Air-gapped document and code search monorepo (React frontend + Rust Cargo workspace)'
   owner: LeeYudok
-  updated: '2026-12-15'
-  repo_url: 'https://github.com/LeeYudok/dok3search'
+  updated: '2027-01-01'
+  repo_url: 'https://github.com/LeeYudok/dok3search-rs'
   tracker: github
-  issue_tracker_url: 'https://github.com/LeeYudok/dok3search/issues'
+  issue_tracker_url: 'https://github.com/LeeYudok/dok3search-rs/issues'
 
 x-design_repo:
   name: dok3search-design

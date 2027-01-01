@@ -240,6 +240,10 @@ pub struct RegisteredSource {
     pub relational: Option<RelationalSourceOptions>,
     pub default_category: String,
     pub default_tag: String,
+    /// Extensions indexed in addition to the connector defaults (local directories only,
+    /// lower-case without a leading dot). Each one must have a registered parser.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_extensions: Vec<String>,
     pub managed_by_env: bool,
     pub created_at_ms: u64,
     pub last_synced_at_ms: Option<u64>,
@@ -264,6 +268,11 @@ pub struct CreateSourceRequest {
     pub default_category: Option<String>,
     #[serde(default)]
     pub default_tag: Option<String>,
+    /// Extra file extensions to index for a `local_dir` source on top of the defaults,
+    /// e.g. `["xml"]` for service-definition XML in a code tree. Structured data stays
+    /// excluded by default because knowledge trees carry corpus manifests.
+    #[serde(default)]
+    pub extra_extensions: Vec<String>,
 }
 
 /// Response returned by `GET /api/v1/sources`.

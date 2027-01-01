@@ -392,6 +392,7 @@ fn contract_dtos_round_trip_json() {
         last_synced_at_ms: Some(1_700_000_001_000),
         document_count: 5,
         last_error: None,
+        extra_extensions: Vec::new(),
     };
     let round_sources: SourceListResponse = serde_json::from_str(
         &serde_json::to_string(&SourceListResponse {

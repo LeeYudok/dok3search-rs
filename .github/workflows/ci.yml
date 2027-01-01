@@ -16,7 +16,7 @@ permissions:
 env:
   # dok3search-design commit whose conformance/ suite this repository must pass.
   # Bump it in the PR that changes behaviour covered by the suite (same pin in dok3search-go).
-  DOK3_CONFORMANCE_REF: 2238f6c080feec0effd545323eb15889ff3518cd
+  DOK3_CONFORMANCE_REF: 9d4b5c6d1766f380eb70fb58f229e3319168875b
 
 jobs:
   rust-fmt:
