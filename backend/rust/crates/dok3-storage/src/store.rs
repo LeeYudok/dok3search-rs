@@ -4,18 +4,20 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use std::thread;
 
 use dok3_core::Dok3Error;
 use dok3_domain::{
     CorpusCatalogEntry, Document, DocumentDetail, DocumentId, DocumentStorePort,
     OriginalDocumentPayload, Principal, RecommendedTerm, RevisionId, SectionCitation,
-    SectionReadRequest, SectionReadResponse, SectionSummary, build_corpus_catalog,
+    SectionReadRequest, SectionReadResponse, SectionSummary, SourceId, build_corpus_catalog,
     build_recommended_terms,
 };
 use sha2::{Digest, Sha256};
 
 use crate::fsutil::{
     acquire_exclusive_lock, atomic_write, atomic_write_if_absent, cleanup_stale_temps, storage_err,
+    write_new_objects,
 };
 
 /// Returns the canonical revision id (`sha256:<hex>`) for original bytes.
@@ -31,6 +33,28 @@ fn sha256_hex(content: &[u8]) -> String {
         out.push_str(&format!("{b:02x}"));
     }
     out
+}
+
+/// SHA-256 hex hashes of many contents, in order, computed on several threads.
+#[must_use]
+pub fn content_hashes(contents: &[&[u8]]) -> Vec<String> {
+    in_parallel(contents, |content| sha256_hex(content))
+}
+
+const WORKERS: usize = 8;
+
+fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let f = &f;
+    thread::scope(|scope| {
+        let workers: Vec<_> = items
+            .chunks(items.len().div_ceil(WORKERS).max(1))
+            .map(|share| scope.spawn(move || share.iter().map(f).collect::<Vec<R>>()))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("worker panicked"))
+            .collect()
+    })
 }
 
 /// Result of [`FileDocumentStore::put`].
@@ -51,7 +75,15 @@ impl PutOutcome {
     }
 }
 
-/// File-backed store: originals in `objects/`, metadata in `documents.json`.
+/// What bookkeeping needs to know about a stored document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentRef {
+    pub id: DocumentId,
+    pub source_id: SourceId,
+    pub revision_id: RevisionId,
+}
+
+/// File-backed store: originals in `objects/`, metadata in `meta.db`.
 #[derive(Debug)]
 pub struct FileDocumentStore {
     _lock: File,
@@ -75,7 +107,7 @@ impl FileDocumentStore {
             let raw = fs::read(&legacy_meta).map_err(|e| storage_err("read metadata", e))?;
             let legacy: BTreeMap<String, Document> =
                 serde_json::from_slice(&raw).map_err(|e| storage_err("decode metadata", e))?;
-            save_docs_to_db(&conn, &legacy)?;
+            save_changes_to_db(&conn, legacy.values(), &[])?;
             let _ = fs::rename(&legacy_meta, root.join("documents.json.migrated"));
             docs = legacy;
         }
@@ -113,13 +145,7 @@ impl FileDocumentStore {
             atomic_write(&object, content)?;
         }
         if metadata_changed {
-            let mut next = docs.clone();
-            next.insert(doc.id.as_str().to_string(), doc);
-            if let Err(err) = self.persist(&next) {
-                self.resync_from_disk(&mut docs);
-                return Err(err);
-            }
-            *docs = next;
+            self.store_changes(&mut docs, vec![doc], &[])?;
         }
         Ok(PutOutcome::Stored(revision))
     }
@@ -127,18 +153,22 @@ impl FileDocumentStore {
     /// Removes document metadata. Returns `false` when the id was unknown.
     /// Original objects are kept (content-addressed, may be shared or audited).
     pub fn delete(&self, id: &DocumentId) -> Result<bool, Dok3Error> {
+        Ok(!self.delete_all(std::slice::from_ref(id))?.is_empty())
+    }
+
+    /// Removes the metadata of many documents in one transaction and returns the
+    /// ids that were known. Original objects are kept, as in [`Self::delete`].
+    pub fn delete_all(&self, ids: &[DocumentId]) -> Result<Vec<DocumentId>, Dok3Error> {
         let mut docs = self.write()?;
-        if !docs.contains_key(id.as_str()) {
-            return Ok(false);
+        let known: Vec<DocumentId> = ids
+            .iter()
+            .filter(|id| docs.contains_key(id.as_str()))
+            .cloned()
+            .collect();
+        if !known.is_empty() {
+            self.store_changes(&mut docs, Vec::new(), &known)?;
         }
-        let mut next = docs.clone();
-        next.remove(id.as_str());
-        if let Err(err) = self.persist(&next) {
-            self.resync_from_disk(&mut docs);
-            return Err(err);
-        }
-        *docs = next;
-        Ok(true)
+        Ok(known)
     }
 
     /// Reads original bytes for an authorized document, verifying the stored hash.
@@ -214,13 +244,7 @@ impl FileDocumentStore {
         if docs.get(doc.id.as_str()) == Some(&doc) {
             return Ok(PutOutcome::Unchanged(revision));
         }
-        let mut next = docs.clone();
-        next.insert(doc.id.as_str().to_string(), doc);
-        if let Err(err) = self.persist(&next) {
-            self.resync_from_disk(&mut docs);
-            return Err(err);
-        }
-        *docs = next;
+        self.store_changes(&mut docs, vec![doc], &[])?;
         Ok(PutOutcome::Stored(revision))
     }
 
@@ -254,13 +278,7 @@ impl FileDocumentStore {
         if docs.get(doc.id.as_str()) == Some(&doc) {
             return Ok(PutOutcome::Unchanged(revision));
         }
-        let mut next = docs.clone();
-        next.insert(doc.id.as_str().to_string(), doc);
-        if let Err(err) = self.persist(&next) {
-            self.resync_from_disk(&mut docs);
-            return Err(err);
-        }
-        *docs = next;
+        self.store_changes(&mut docs, vec![doc], &[])?;
         Ok(PutOutcome::Stored(revision))
     }
 
@@ -273,49 +291,124 @@ impl FileDocumentStore {
         Ok(docs.values().cloned().collect())
     }
 
-    /// Persists a batch of scanned documents in a single `documents.json` rewrite while
-    /// preserving `objects/<sha256>` immutability (`atomic_write_if_absent` + `object_intact`).
+    /// Returns id, source and revision of every document without copying the bodies.
+    pub fn document_refs(&self) -> Result<Vec<DocumentRef>, Dok3Error> {
+        let docs = self
+            .docs
+            .read()
+            .map_err(|_| Dok3Error::Internal("store lock poisoned".into()))?;
+        Ok(docs
+            .values()
+            .map(|doc| DocumentRef {
+                id: doc.id.clone(),
+                source_id: doc.source_id.clone(),
+                revision_id: doc.revision_id.clone(),
+            })
+            .collect())
+    }
+
+    /// Checks that the originals of unchanged documents are present and intact.
+    pub fn verify_originals(&self, docs: &[DocumentRef]) -> Result<(), Dok3Error> {
+        let intact = in_parallel(docs, |doc| {
+            let revision = doc.revision_id.as_str();
+            let hash = revision.strip_prefix("sha256:").unwrap_or(revision);
+            object_intact(&self.object_path(hash), hash)
+        });
+        match docs.iter().zip(intact).find(|(_, intact)| !intact) {
+            None => Ok(()),
+            Some((doc, _)) => Err(Dok3Error::Storage(format!(
+                "original for '{}' failed integrity check",
+                doc.id
+            ))),
+        }
+    }
+
+    /// Returns a copy of the document without an access check, for indexing.
+    pub fn document(&self, id: &DocumentId) -> Result<Option<Document>, Dok3Error> {
+        let docs = self
+            .docs
+            .read()
+            .map_err(|_| Dok3Error::Internal("store lock poisoned".into()))?;
+        Ok(docs.get(id.as_str()).cloned())
+    }
+
+    /// Calls `visit` for every document in id order without copying them.
+    /// The store is read-locked meanwhile, so `visit` must not write to it.
+    pub fn for_each_document<E: From<Dok3Error>>(
+        &self,
+        mut visit: impl FnMut(&Document) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let docs = self
+            .docs
+            .read()
+            .map_err(|_| Dok3Error::Internal("store lock poisoned".into()))?;
+        docs.values().try_for_each(&mut visit)
+    }
+
+    /// Persists a batch of scanned documents in a single `meta.db` transaction while
+    /// preserving `objects/<sha256>` immutability (`write_new_objects` + `object_intact`).
     pub fn sync_scanned_batch(
         &self,
         items: Vec<(Document, Option<Vec<u8>>)>,
     ) -> Result<Vec<(DocumentId, PutOutcome)>, Dok3Error> {
+        if items
+            .iter()
+            .any(|(doc, _)| doc.id.as_str().trim().is_empty())
+        {
+            return Err(Dok3Error::InvalidInput(
+                "document id must not be empty".into(),
+            ));
+        }
         let mut docs = self.write()?;
-        let mut next = docs.clone();
+        let mut changed: BTreeMap<String, Document> = BTreeMap::new();
         let mut outcomes = Vec::with_capacity(items.len());
-        let mut any_metadata_changed = false;
+
+        let contents: Vec<&[u8]> = items
+            .iter()
+            .filter_map(|(_, bytes)| bytes.as_deref())
+            .collect();
+        let objects: Vec<(String, &[u8])> = content_hashes(&contents)
+            .into_iter()
+            .zip(contents)
+            .collect();
+        let created = write_new_objects(&self.root.join("objects"), &objects)?;
+        let mut written = objects
+            .into_iter()
+            .map(|(hash, _)| hash)
+            .zip(created)
+            .collect::<Vec<_>>()
+            .into_iter();
 
         for (mut doc, bytes_opt) in items {
-            if doc.id.as_str().trim().is_empty() {
-                return Err(Dok3Error::InvalidInput(
-                    "document id must not be empty".into(),
-                ));
-            }
             let doc_id = doc.id.clone();
+            let current = changed
+                .get(doc.id.as_str())
+                .or_else(|| docs.get(doc.id.as_str()));
             match bytes_opt {
-                Some(content) => {
-                    let hash = sha256_hex(&content);
+                Some(_) => {
+                    let (hash, created) = written
+                        .next()
+                        .ok_or_else(|| Dok3Error::Internal("object batch out of step".into()))?;
                     let revision = RevisionId::new(format!("sha256:{hash}"));
                     doc.revision_id = revision.clone();
                     doc.content_hash = hash.clone();
 
                     let object = self.object_path(&hash);
-                    if !atomic_write_if_absent(&object, &content)? && !object_intact(&object, &hash)
-                    {
+                    if !created && !object_intact(&object, &hash) {
                         return Err(Dok3Error::Storage(format!(
                             "existing object '{}' failed integrity check",
                             object.display()
                         )));
                     }
-                    if next.get(doc.id.as_str()) == Some(&doc) {
+                    if current == Some(&doc) {
                         outcomes.push((doc_id, PutOutcome::Unchanged(revision)));
                     } else {
-                        next.insert(doc.id.as_str().to_string(), doc);
-                        any_metadata_changed = true;
+                        changed.insert(doc.id.as_str().to_string(), doc);
                         outcomes.push((doc_id, PutOutcome::Stored(revision)));
                     }
                 }
                 None => {
-                    let existing = next.get(doc.id.as_str()).ok_or_else(|| {
+                    let existing = current.ok_or_else(|| {
                         Dok3Error::NotFound(format!("document '{}' not found", doc.id))
                     })?;
                     let hash = existing.content_hash.clone();
@@ -332,23 +425,18 @@ impl FileDocumentStore {
                             doc.id
                         )));
                     }
-                    if next.get(doc.id.as_str()) == Some(&doc) {
+                    if current == Some(&doc) {
                         outcomes.push((doc_id, PutOutcome::Unchanged(revision)));
                     } else {
-                        next.insert(doc.id.as_str().to_string(), doc);
-                        any_metadata_changed = true;
+                        changed.insert(doc.id.as_str().to_string(), doc);
                         outcomes.push((doc_id, PutOutcome::Stored(revision)));
                     }
                 }
             }
         }
 
-        if any_metadata_changed {
-            if let Err(err) = self.persist(&next) {
-                self.resync_from_disk(&mut docs);
-                return Err(err);
-            }
-            *docs = next;
+        if !changed.is_empty() {
+            self.store_changes(&mut docs, changed.into_values().collect(), &[])?;
         }
         Ok(outcomes)
     }
@@ -357,9 +445,26 @@ impl FileDocumentStore {
         self.root.join("objects").join(hash)
     }
 
-    fn persist(&self, docs: &BTreeMap<String, Document>) -> Result<(), Dok3Error> {
-        let conn = crate::meta_db::open_meta_db(&self.root)?;
-        save_docs_to_db(&conn, docs)
+    /// Writes only the given rows, then applies them to `docs`.
+    fn store_changes(
+        &self,
+        docs: &mut BTreeMap<String, Document>,
+        upserts: Vec<Document>,
+        deletes: &[DocumentId],
+    ) -> Result<(), Dok3Error> {
+        let saved = crate::meta_db::open_meta_db(&self.root)
+            .and_then(|conn| save_changes_to_db(&conn, upserts.iter(), deletes));
+        if let Err(err) = saved {
+            self.resync_from_disk(docs);
+            return Err(err);
+        }
+        for id in deletes {
+            docs.remove(id.as_str());
+        }
+        for doc in upserts {
+            docs.insert(doc.id.as_str().to_string(), doc);
+        }
+        Ok(())
     }
 
     fn resync_from_disk(&self, docs: &mut BTreeMap<String, Document>) {
@@ -556,22 +661,26 @@ fn load_docs_from_db(conn: &rusqlite::Connection) -> Result<BTreeMap<String, Doc
     Ok(docs)
 }
 
-fn save_docs_to_db(
+fn save_changes_to_db<'a>(
     conn: &rusqlite::Connection,
-    docs: &BTreeMap<String, Document>,
+    upserts: impl Iterator<Item = &'a Document>,
+    deletes: &[DocumentId],
 ) -> Result<(), Dok3Error> {
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| Dok3Error::Storage(format!("begin meta.db tx: {e}")))?;
-    tx.execute("DELETE FROM documents", [])
-        .map_err(|e| Dok3Error::Storage(format!("clear documents: {e}")))?;
+    for id in deletes {
+        tx.execute("DELETE FROM documents WHERE id = ?1", [id.as_str()])
+            .map_err(|e| Dok3Error::Storage(format!("delete document '{id}': {e}")))?;
+    }
     {
         let mut stmt = tx
             .prepare(
-                "INSERT INTO documents (id, source_id, content_hash, payload_json) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT OR REPLACE INTO documents (id, source_id, content_hash, payload_json) VALUES (?1, ?2, ?3, ?4)",
             )
             .map_err(|e| Dok3Error::Storage(format!("prepare insert document: {e}")))?;
-        for (id, doc) in docs {
+        for doc in upserts {
+            let id = doc.id.as_str();
             let json = serde_json::to_string(doc)
                 .map_err(|e| Dok3Error::Storage(format!("encode document '{id}': {e}")))?;
             stmt.execute(rusqlite::params![

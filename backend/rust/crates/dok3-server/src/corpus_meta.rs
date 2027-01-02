@@ -7,7 +7,7 @@ use std::path::Path;
 use dok3_domain::Document;
 use serde_json::Value;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CorpusChapterMeta {
     pub source: String,
     pub category: String,
@@ -18,7 +18,7 @@ pub(crate) struct CorpusChapterMeta {
     pub tags: Vec<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct CorpusMetadataIndex {
     by_rel_path: HashMap<String, CorpusChapterMeta>,
 }

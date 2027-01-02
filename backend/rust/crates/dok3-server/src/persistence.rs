@@ -1,6 +1,6 @@
 //! Durable file-backed document storage, change journal, and Blue-Green generation wiring.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -27,7 +27,9 @@ use dok3_index_manager::{
 };
 use dok3_parser::ParserRegistry;
 use dok3_search::SearchService;
-use dok3_storage::{FileChangeJournal, FileDocumentStore, PutOutcome, content_revision};
+use dok3_storage::{
+    DocumentRef, FileChangeJournal, FileDocumentStore, PutOutcome, content_hashes, content_revision,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::classification::{ClassificationStore, classification_from_doc};
@@ -53,7 +55,12 @@ struct LocalGenerationBackend {
     journal: Arc<FileChangeJournal>,
     indexes: BTreeMap<String, Arc<TantivyIndex>>,
     active_snapshot: Option<Arc<SearchSnapshot<Arc<TantivyIndex>>>>,
+    /// Index every document again instead of starting from the active generation.
+    from_scratch: bool,
 }
+
+/// Above this share of the documents, changes are not worth replaying.
+const MAX_REPLAY_SHARE: usize = 4;
 
 impl LocalGenerationBackend {
     fn new(
@@ -67,6 +74,7 @@ impl LocalGenerationBackend {
             journal,
             indexes: BTreeMap::new(),
             active_snapshot: None,
+            from_scratch: false,
         }
     }
 
@@ -96,6 +104,78 @@ impl LocalGenerationBackend {
         Ok(index)
     }
 
+    /// Builds `generation` from the active one plus the journaled changes since.
+    /// `None` if that is not possible or not sure to be complete: then the caller
+    /// indexes every document.
+    fn derive_from_active(&mut self, generation: &str, s0: u64) -> Option<Arc<TantivyIndex>> {
+        if self.from_scratch {
+            return None;
+        }
+        let active = self.active_snapshot.clone()?;
+        let manifest = &active.manifest;
+        if manifest.schema_version != u64::from(SCHEMA_VERSION)
+            || manifest.analyzer_version != current_analyzer_version()
+            || manifest.acl_policy_version != ACL_POLICY_VERSION
+        {
+            return None;
+        }
+        let dir = self.tantivy_dir(generation);
+        match self.replay_onto_copy(&active, &dir, generation, s0) {
+            Ok(Some(index)) => {
+                let index = Arc::new(index);
+                self.indexes
+                    .insert(generation.to_string(), Arc::clone(&index));
+                Some(index)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                eprintln!("incremental index update failed, rebuilding: {err}");
+                let _ = fs::remove_dir_all(&dir);
+                None
+            }
+        }
+    }
+
+    fn replay_onto_copy(
+        &self,
+        active: &SearchSnapshot<Arc<TantivyIndex>>,
+        dir: &Path,
+        generation: &str,
+        s0: u64,
+    ) -> Result<Option<TantivyIndex>, Dok3Error> {
+        let events = self.journal.read_after(
+            Sequence::new(active.manifest.applied_change_sequence),
+            usize::MAX,
+        )?;
+        let changed: BTreeSet<&str> = events
+            .iter()
+            .filter(|event| event.sequence.get() <= s0)
+            .map(|event| event.document_id.as_str())
+            .collect();
+        let documents = self.store.document_count();
+        if changed.is_empty() || changed.len() > documents / MAX_REPLAY_SHARE {
+            return Ok(None);
+        }
+        let index = active
+            .reader
+            .derive(dir, GenerationId::new(generation.to_string()))?;
+        for id in changed {
+            let id = DocumentId::new(id.to_string());
+            match self.store.document(&id)? {
+                Some(doc) => index.upsert_document(&doc)?,
+                None => index.delete_document(&id)?,
+            }
+        }
+        index.commit_and_reload(Some(Sequence::new(s0)))?;
+        if index.doc_count() != documents as u64 {
+            return Err(Dok3Error::Index(format!(
+                "{} documents after the replay, want {documents}",
+                index.doc_count()
+            )));
+        }
+        Ok(Some(index))
+    }
+
     fn write_manifest(&self, manifest: &Manifest) -> ManagerResult<()> {
         let dir = self.generation_dir(&manifest.generation_id);
         fs::create_dir_all(&dir)?;
@@ -119,16 +199,16 @@ impl GenerationBackend for LocalGenerationBackend {
     type Reader = Arc<TantivyIndex>;
 
     fn build_generation(&mut self, generation: &str, s0: u64) -> ManagerResult<()> {
-        let index = self.ensure_index(generation)?;
-        let docs = self
-            .store
-            .list_documents()
-            .map_err(|err| ManagerError::Backend(err.to_string()))?;
-        for doc in &docs {
-            index
-                .upsert_document(doc)
-                .map_err(|err| ManagerError::Backend(err.to_string()))?;
-        }
+        let index = match self.derive_from_active(generation, s0) {
+            Some(index) => index,
+            None => {
+                let index = self.ensure_index(generation)?;
+                self.store
+                    .for_each_document(|doc| index.upsert_document(doc))
+                    .map_err(|err| ManagerError::Backend(err.to_string()))?;
+                index
+            }
+        };
         index
             .commit_and_reload(Some(Sequence::new(s0)))
             .map_err(|err| ManagerError::Backend(err.to_string()))?;
@@ -1497,19 +1577,13 @@ fn cleanup_source_docs(
     journal: &FileChangeJournal,
     classifications: &mut ClassificationStore,
 ) -> Result<usize, Dok3Error> {
-    let docs = store.list_documents()?;
-    let mut deleted_documents = 0usize;
-    for doc in docs {
-        if doc.source_id.as_str() == source_id && store.delete(&doc.id)? {
-            journal.append(ChangeEvent {
-                sequence: Sequence::new(0),
-                document_id: doc.id,
-                revision_id: RevisionId::new("deleted"),
-                kind: ChangeKind::Delete,
-            })?;
-            deleted_documents += 1;
-        }
-    }
+    let ids: Vec<DocumentId> = store
+        .document_refs()?
+        .into_iter()
+        .filter(|doc| doc.source_id.as_str() == source_id)
+        .map(|doc| doc.id)
+        .collect();
+    let deleted_documents = delete_documents(&ids, store, journal)?;
     let surviving_ids: HashSet<String> = store
         .document_ids()?
         .into_iter()
@@ -1605,6 +1679,7 @@ fn ensure_active_generation(
     }
 
     let gen_id = allocate_generation_id(manager, seq);
+    manager.backend_mut().from_scratch = force_rebuild;
     manager
         .build_generation(&gen_id, seq)
         .map_err(|err| err.to_string())?;
@@ -1725,9 +1800,41 @@ fn scan_and_store_source(
     let corpus_meta = CorpusMetadataIndex::load(Path::new(&entry.path));
     let mut seen_ids = HashSet::with_capacity(report.files.len());
     let mut indexed = 0usize;
-    let mut batch_items: Vec<(Document, Option<Vec<u8>>)> = Vec::with_capacity(report.files.len());
+    let mut batch_items: Vec<(Document, Option<Vec<u8>>)> = Vec::new();
 
-    for file in report.files {
+    // Files this process has already worked through keep their stored document.
+    let mut known = classifications.take_processed(connector.config(), &corpus_meta);
+    if full {
+        known.clear();
+    }
+    let stored: HashMap<String, DocumentRef> = if known.is_empty() {
+        HashMap::new()
+    } else {
+        store
+            .document_refs()
+            .map_err(|err| err.to_string())?
+            .into_iter()
+            .map(|doc| (doc.id.as_str().to_string(), doc))
+            .collect()
+    };
+    let mut processed = HashMap::with_capacity(report.files.len());
+    let mut unchanged = Vec::new();
+    let contents: Vec<&[u8]> = report.files.iter().map(|file| &file.bytes[..]).collect();
+    let hashes = content_hashes(&contents);
+
+    for (file, content_hash) in report.files.into_iter().zip(hashes) {
+        let id = file.document_id.as_str();
+        if known.get(id) == Some(&content_hash)
+            && let Some(doc) = stored.get(id)
+            && doc.source_id == connector.config().source_id
+            && doc.revision_id.as_str().strip_prefix("sha256:") == Some(content_hash.as_str())
+        {
+            unchanged.push(doc.clone());
+            seen_ids.insert(id.to_string());
+            processed.insert(id.to_string(), content_hash);
+            indexed += 1;
+            continue;
+        }
         let parsed = match parser.parse_auto(&file.media_type, &file.filename, &file.bytes) {
             Ok(parsed) => parsed,
             Err(err) => {
@@ -1738,12 +1845,6 @@ fn scan_and_store_source(
         let mut document = build_document(connector.config(), &file, &parsed);
         apply_detected_language(&mut document, &parsed.normalized_text);
         let corpus_override = corpus_meta.apply(&mut document, &file.relative_path);
-        let rev = content_revision(&file.bytes);
-        let content_hash = rev
-            .as_str()
-            .strip_prefix("sha256:")
-            .unwrap_or(rev.as_str())
-            .to_string();
         let default_cat = corpus_override
             .as_ref()
             .map_or(connector.config().category.as_str(), |m| {
@@ -1794,26 +1895,22 @@ fn scan_and_store_source(
             .as_deref()
             == Some(content_hash.as_str());
         let bytes_opt = (!unchanged_content).then_some(file.bytes);
+        processed.insert(doc_id.as_str().to_string(), content_hash);
         batch_items.push((document, bytes_opt));
         indexed += 1;
     }
 
-    let outcomes = store
-        .sync_scanned_batch(batch_items)
+    store
+        .verify_originals(&unchanged)
         .map_err(|err| err.to_string())?;
-    for (doc_id, put_outcome) in outcomes {
-        if let PutOutcome::Stored(rev) = put_outcome {
-            journal
-                .append(ChangeEvent {
-                    sequence: Sequence::new(0),
-                    document_id: doc_id.clone(),
-                    revision_id: rev,
-                    kind: ChangeKind::Upsert,
-                })
-                .map_err(|err| err.to_string())?;
-            synced_this_pass.insert(doc_id.as_str().to_string());
-        }
-    }
+    store_scanned_batch(
+        batch_items,
+        store,
+        journal,
+        classifications,
+        synced_this_pass,
+    )?;
+    classifications.set_processed(connector.config().clone(), corpus_meta, processed);
 
     Ok(SourceScanOutcome::Scanned {
         indexed,
@@ -1886,22 +1983,13 @@ fn scan_and_store_sqlite_source(
             batch_items.push((document, bytes_opt));
             indexed += 1;
         }
-        let outcomes = store
-            .sync_scanned_batch(batch_items)
-            .map_err(|err| err.to_string())?;
-        for (doc_id, put_outcome) in outcomes {
-            if let PutOutcome::Stored(rev) = put_outcome {
-                journal
-                    .append(ChangeEvent {
-                        sequence: Sequence::new(0),
-                        document_id: doc_id.clone(),
-                        revision_id: rev,
-                        kind: ChangeKind::Upsert,
-                    })
-                    .map_err(|err| err.to_string())?;
-                synced_this_pass.insert(doc_id.as_str().to_string());
-            }
-        }
+        store_scanned_batch(
+            batch_items,
+            store,
+            journal,
+            classifications,
+            synced_this_pass,
+        )?;
 
         let next = batch.next_cursor;
         if !batch.has_more {
@@ -2012,35 +2100,17 @@ fn scan_and_store_relational_source(
             batch_items.push((document, bytes_opt));
             indexed += 1;
         }
-        let outcomes = store
-            .sync_scanned_batch(batch_items)
-            .map_err(|err| err.to_string())?;
-        for (doc_id, put_outcome) in outcomes {
-            if let PutOutcome::Stored(rev) = put_outcome {
-                journal
-                    .append(ChangeEvent {
-                        sequence: Sequence::new(0),
-                        document_id: doc_id.clone(),
-                        revision_id: rev,
-                        kind: ChangeKind::Upsert,
-                    })
-                    .map_err(|err| err.to_string())?;
-                synced_this_pass.insert(doc_id.as_str().to_string());
-            }
-        }
-        for del_id in batch.deleted_ids {
+        store_scanned_batch(
+            batch_items,
+            store,
+            journal,
+            classifications,
+            synced_this_pass,
+        )?;
+        for del_id in &batch.deleted_ids {
             seen_ids.remove(del_id.as_str());
-            if store.delete(&del_id).map_err(|err| err.to_string())? {
-                journal
-                    .append(ChangeEvent {
-                        sequence: Sequence::new(0),
-                        document_id: del_id,
-                        revision_id: RevisionId::new("deleted"),
-                        kind: ChangeKind::Delete,
-                    })
-                    .map_err(|err| err.to_string())?;
-            }
         }
+        delete_documents(&batch.deleted_ids, store, journal).map_err(|err| err.to_string())?;
 
         let next = batch.next_cursor;
         if !batch.has_more {
@@ -2072,7 +2142,57 @@ fn scan_and_store_relational_source(
     })
 }
 
-fn doc_counts_by_source(docs: &[Document]) -> BTreeMap<String, usize> {
+/// Stores scanned documents and journals the changed ones. Classifications go to disk
+/// first: a crash in between leaves them marked as pending for the next pass.
+fn store_scanned_batch(
+    items: Vec<(Document, Option<Vec<u8>>)>,
+    store: &FileDocumentStore,
+    journal: &FileChangeJournal,
+    classifications: &mut ClassificationStore,
+    synced_this_pass: &mut HashSet<String>,
+) -> Result<(), String> {
+    classifications.flush()?;
+    let outcomes = store
+        .sync_scanned_batch(items)
+        .map_err(|err| err.to_string())?;
+    let mut changes = Vec::new();
+    for (document_id, outcome) in outcomes {
+        if let PutOutcome::Stored(revision_id) = outcome {
+            synced_this_pass.insert(document_id.as_str().to_string());
+            changes.push(ChangeEvent {
+                sequence: Sequence::new(0),
+                document_id,
+                revision_id,
+                kind: ChangeKind::Upsert,
+            });
+        }
+    }
+    journal.append_all(changes).map_err(|err| err.to_string())
+}
+
+/// Deletes documents and journals the deletions. Returns how many existed.
+fn delete_documents(
+    ids: &[DocumentId],
+    store: &FileDocumentStore,
+    journal: &FileChangeJournal,
+) -> Result<usize, Dok3Error> {
+    let deleted = store.delete_all(ids)?;
+    let count = deleted.len();
+    journal.append_all(
+        deleted
+            .into_iter()
+            .map(|document_id| ChangeEvent {
+                sequence: Sequence::new(0),
+                document_id,
+                revision_id: RevisionId::new("deleted"),
+                kind: ChangeKind::Delete,
+            })
+            .collect(),
+    )?;
+    Ok(count)
+}
+
+fn doc_counts_by_source(docs: &[DocumentRef]) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     for doc in docs {
         *counts
@@ -2146,7 +2266,7 @@ fn sync_sources_to_storage(
     }
 
     if healthy_scanned_sources.is_empty() && !failed_errors.is_empty() {
-        let existing_docs = store.list_documents().map_err(|err| err.to_string())?;
+        let existing_docs = store.document_refs().map_err(|err| err.to_string())?;
         let counts = doc_counts_by_source(&existing_docs);
         let _ = sources.update_sync_results(&scan_outcomes, &counts, now_ms());
         return Err(failed_errors.join("; "));
@@ -2157,7 +2277,8 @@ fn sync_sources_to_storage(
         .into_iter()
         .map(|src| src.source_id)
         .collect();
-    let existing_docs = store.list_documents().map_err(|err| err.to_string())?;
+    let existing_docs = store.document_refs().map_err(|err| err.to_string())?;
+    let mut stale_ids = Vec::new();
     for doc in existing_docs {
         let src_id = doc.source_id.as_str();
         let should_delete = if !live_source_ids.contains(src_id) {
@@ -2172,19 +2293,13 @@ fn sync_sources_to_storage(
         } else {
             false
         };
-        if should_delete && store.delete(&doc.id).map_err(|err| err.to_string())? {
-            journal
-                .append(ChangeEvent {
-                    sequence: Sequence::new(0),
-                    document_id: doc.id,
-                    revision_id: RevisionId::new("deleted"),
-                    kind: ChangeKind::Delete,
-                })
-                .map_err(|err| err.to_string())?;
+        if should_delete {
+            stale_ids.push(doc.id);
         }
     }
+    delete_documents(&stale_ids, store, journal).map_err(|err| err.to_string())?;
 
-    let surviving_docs = store.list_documents().map_err(|err| err.to_string())?;
+    let surviving_docs = store.document_refs().map_err(|err| err.to_string())?;
     let surviving_ids: HashSet<String> = surviving_docs
         .iter()
         .map(|doc| doc.id.as_str().to_string())
@@ -2278,38 +2393,35 @@ fn reconcile_store_journal(
         latest.insert(event.document_id.as_str().to_string(), state);
     }
 
-    let docs = store.list_documents().map_err(|err| err.to_string())?;
+    let docs = store.document_refs().map_err(|err| err.to_string())?;
     let mut live_ids = HashSet::with_capacity(docs.len());
+    let mut missing = Vec::new();
     for doc in docs {
         let key = doc.id.as_str().to_string();
         if latest.get(&key).and_then(|v| v.as_ref()) != Some(&doc.revision_id)
             || pending_index_ids.contains(&key)
         {
-            journal
-                .append(ChangeEvent {
-                    sequence: Sequence::new(0),
-                    document_id: doc.id,
-                    revision_id: doc.revision_id,
-                    kind: ChangeKind::Upsert,
-                })
-                .map_err(|err| err.to_string())?;
+            missing.push(ChangeEvent {
+                sequence: Sequence::new(0),
+                document_id: doc.id,
+                revision_id: doc.revision_id,
+                kind: ChangeKind::Upsert,
+            });
         }
         live_ids.insert(key);
     }
 
     for (id, recorded) in latest {
         if recorded.is_some() && !live_ids.contains(&id) {
-            journal
-                .append(ChangeEvent {
-                    sequence: Sequence::new(0),
-                    document_id: DocumentId::new(id),
-                    revision_id: RevisionId::new("deleted"),
-                    kind: ChangeKind::Delete,
-                })
-                .map_err(|err| err.to_string())?;
+            missing.push(ChangeEvent {
+                sequence: Sequence::new(0),
+                document_id: DocumentId::new(id),
+                revision_id: RevisionId::new("deleted"),
+                kind: ChangeKind::Delete,
+            });
         }
     }
-    Ok(())
+    journal.append_all(missing).map_err(|err| err.to_string())
 }
 
 fn allocate_generation_id(manager: &IndexManager<LocalGenerationBackend>, seq: u64) -> String {
@@ -2672,6 +2784,96 @@ mod tests {
             )
             .unwrap();
         assert_eq!(added.total_hits, 1);
+    }
+
+    #[test]
+    fn incremental_generation_reuses_segments_and_matches_a_full_rebuild() {
+        let source = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        // Words without digits that are nothing alike: search splits and tolerates typos.
+        let word = |label: &str| -> String {
+            content_revision(label.as_bytes())
+                .as_str()
+                .trim_start_matches("sha256:")
+                .chars()
+                .take(16)
+                .map(|hex| char::from(b'a' + hex.to_digit(16).unwrap() as u8))
+                .collect()
+        };
+        let write = |name: &str, text: &str| {
+            fs::write(
+                source.path().join(name),
+                format!("# {name}\n\n{text} shared\n"),
+            )
+            .unwrap();
+        };
+        for i in 0..40 {
+            write(&format!("doc-{i:02}.md"), &word(&format!("original{i}")));
+        }
+        let (runtime, _) = PersistentRuntime::open(source.path(), data.path()).unwrap();
+        let active = || runtime.live_active_generation().0.unwrap();
+        let segments = |generation: &str| -> BTreeSet<String> {
+            fs::read_dir(
+                data.path()
+                    .join("generations")
+                    .join(generation)
+                    .join("tantivy"),
+            )
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".store"))
+            .collect()
+        };
+        let found = |query: &str| {
+            let request = SearchRequest {
+                query: query.to_string(),
+                limit: 50,
+                ..SearchRequest::default()
+            };
+            let response = runtime
+                .service()
+                .search(&Principal::anonymous_public(), &request)
+                .unwrap();
+            let ids: BTreeSet<String> = response
+                .hits
+                .iter()
+                .map(|hit| hit.document_id.as_str().to_string())
+                .collect();
+            (response.total_hits, ids)
+        };
+        let first = active();
+        let first_segments = segments(&first);
+
+        // Two rounds, so that the second starts from a generation that was derived itself.
+        for round in 0..2 {
+            write("doc-01.md", &word(&format!("changed{round}")));
+            write(&format!("new-{round}.md"), &word(&format!("added{round}")));
+            fs::remove_file(source.path().join(format!("doc-1{round}.md"))).unwrap();
+            assert!(runtime.refresh().unwrap().rebuilt);
+            if round == 0 {
+                assert_ne!(active(), first);
+                assert!(!segments(&active()).is_disjoint(&first_segments));
+            }
+            assert_eq!(found(&word(&format!("changed{round}"))).0, 1);
+            assert_eq!(found(&word(&format!("added{round}"))).0, 1);
+            assert_eq!(found(&word(&format!("original1{round}"))).0, 0);
+            assert_eq!(found(&word("original1")).0, 0);
+            assert_eq!(found("shared").0, 40);
+        }
+        assert!(!runtime.refresh().unwrap().rebuilt);
+
+        let mut queries = vec!["shared".to_string()];
+        queries.extend(["changed0", "changed1", "original5", "added1", "original11"].map(word));
+        let incremental: Vec<_> = queries.iter().map(|query| found(query)).collect();
+        let derived_segments = segments(&active());
+        let full = TriggerIndexJobRequest {
+            mode: IndexJobMode::Full,
+            ..TriggerIndexJobRequest::default()
+        };
+        runtime.run_job("manual", &full).unwrap();
+        assert!(segments(&active()).is_disjoint(&derived_segments));
+        let rebuilt: Vec<_> = queries.iter().map(|query| found(query)).collect();
+        assert_eq!(incremental, rebuilt);
     }
 
     #[test]

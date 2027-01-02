@@ -14,4 +14,4 @@ mod meta_db;
 mod store;
 
 pub use journal::FileChangeJournal;
-pub use store::{FileDocumentStore, PutOutcome, content_revision};
+pub use store::{DocumentRef, FileDocumentStore, PutOutcome, content_hashes, content_revision};

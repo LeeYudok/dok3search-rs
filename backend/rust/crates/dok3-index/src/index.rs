@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Mutex, RwLock};
 
@@ -23,14 +23,22 @@ use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, EmptyQuery, FuzzyTermQuery, Occur, Query, TermQuery,
 };
 use tantivy::schema::{IndexRecordOption, Schema};
-use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, Term};
+use tantivy::{
+    Directory, Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, Term,
+};
 
 use crate::schema::{
     IndexFields, SCHEMA_VERSION, StoredHitMeta, build_schema, is_identifier_char, read_stored_str,
     register_tokenizers, to_tantivy_document,
 };
 
-const WRITER_HEAP_BYTES: usize = 15_000_000;
+/// Memory before the writer cuts a segment. Every segment costs several flushes and
+/// later merges, so a small value makes a full build slow.
+const WRITER_HEAP_BYTES: usize = 128_000_000;
+
+/// Tantivy's own files next to the segments.
+const META_FILE: &str = "meta.json";
+const MANAGED_FILE: &str = ".managed.json";
 
 type QueryClause = (Occur, Box<dyn Query>);
 
@@ -46,6 +54,8 @@ const DEFAULT_TOPICS: &[(&str, &str)] = &[("rust", "Rust"), ("go", "Go")];
 
 /// Tantivy-backed search index with a single serialized writer and manual reader reloads.
 pub struct TantivyIndex {
+    /// `None` for an index in memory.
+    dir: Option<PathBuf>,
     fields: IndexFields,
     writer: Mutex<IndexWriter<TantivyDocument>>,
     reader: IndexReader,
@@ -67,7 +77,7 @@ impl TantivyIndex {
     pub fn create_in_ram(generation_id: GenerationId) -> Result<Self, Dok3Error> {
         let (schema, fields) = build_schema();
         let index = Index::create_in_ram(schema);
-        Self::finish_init(index, fields, generation_id)
+        Self::finish_init(index, fields, generation_id, None)
     }
 
     /// Opens an existing disk index at `dir` or initializes a new one with the schema.
@@ -83,13 +93,90 @@ impl TantivyIndex {
             ))
         })?;
         let reconciled = reconcile_fields(&index.schema(), fields)?;
-        Self::finish_init(index, reconciled, generation_id)
+        let mut opened = Self::finish_init(index, reconciled, generation_id, None)?;
+        opened.dir = Some(dir.to_path_buf());
+        Ok(opened)
+    }
+
+    /// Starts a new generation in the empty directory `dir` from what this index has
+    /// committed. Segment files never change once written, so they are hard-linked
+    /// (or copied where the file system has no links) instead of indexed again.
+    pub fn derive(&self, dir: &Path, generation_id: GenerationId) -> Result<Self, Dok3Error> {
+        let fail = |what: &str, err: String| Dok3Error::Index(format!("failed to {what}: {err}"));
+        let writer = self
+            .writer
+            .lock()
+            .map_err(|_| Dok3Error::Internal("index writer mutex poisoned".to_string()))?;
+        let source = writer.index();
+        let read_meta = || {
+            source
+                .directory()
+                .atomic_read(Path::new(META_FILE))
+                .map_err(|e| fail("read index meta", e.to_string()))
+        };
+        fs::create_dir_all(dir).map_err(|e| fail("create index dir", e.to_string()))?;
+
+        // A background merge may replace segments while they are being linked.
+        // The metadata tells: it is the same before and after.
+        let meta = read_meta()?;
+        let segments: HashSet<String> = source
+            .searchable_segment_metas()
+            .map_err(|e| fail("list segments", e.to_string()))?
+            .iter()
+            .map(|segment| segment.id().uuid_string())
+            .collect();
+        let from = self
+            .dir
+            .as_deref()
+            .ok_or_else(|| fail("derive index", "it is not on disk".to_string()))?;
+        let mut files = HashSet::from([META_FILE.to_string()]);
+        for entry in fs::read_dir(from).map_err(|e| fail("list index dir", e.to_string()))? {
+            let entry = entry.map_err(|e| fail("list index dir", e.to_string()))?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            // Segment files are named <segment id>.<component>.
+            if !name
+                .split_once('.')
+                .is_some_and(|(id, _)| segments.contains(id))
+            {
+                continue;
+            }
+            let to = dir.join(&name);
+            if fs::hard_link(entry.path(), &to).is_err() {
+                fs::copy(entry.path(), &to).map_err(|e| fail("copy segment", e.to_string()))?;
+            }
+            files.insert(name);
+        }
+        if read_meta()? != meta {
+            return Err(fail("derive index", "its segments changed".to_string()));
+        }
+        drop(writer);
+
+        let managed =
+            serde_json::to_vec(&files).map_err(|e| fail("encode managed files", e.to_string()))?;
+        fs::write(dir.join(MANAGED_FILE), managed)
+            .and_then(|()| fs::write(dir.join(META_FILE), &meta))
+            .map_err(|e| fail("write index meta", e.to_string()))?;
+        let directory =
+            MmapDirectory::open(dir).map_err(|e| fail("open index dir", e.to_string()))?;
+        let index = Index::open(directory).map_err(|e| fail("open index", e.to_string()))?;
+        let fields = reconcile_fields(&index.schema(), self.fields)?;
+        let embeddings = self
+            .embeddings
+            .read()
+            .map_err(|_| Dok3Error::Internal("embeddings lock poisoned".to_string()))?
+            .clone();
+        let mut derived = Self::finish_init(index, fields, generation_id, Some(embeddings))?;
+        derived.dir = Some(dir.to_path_buf());
+        Ok(derived)
     }
 
     fn finish_init(
         index: Index,
         fields: IndexFields,
         generation_id: GenerationId,
+        embeddings: Option<HashMap<String, [f32; EMBEDDING_DIM]>>,
     ) -> Result<Self, Dok3Error> {
         register_tokenizers(&index);
         let writer = index
@@ -110,9 +197,11 @@ impl TantivyIndex {
             reader_state: ReaderState::Ready,
         };
 
-        let embeddings = load_embeddings_from_reader(&reader, &fields);
+        let embeddings =
+            embeddings.unwrap_or_else(|| load_embeddings_from_reader(&reader, &fields));
 
         Ok(Self {
+            dir: None,
             fields,
             writer: Mutex::new(writer),
             reader,
