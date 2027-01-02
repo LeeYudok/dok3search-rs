@@ -1,6 +1,6 @@
 //! Corpus manifest (`index.json` / `provenance.json`) loader for local and persistent indexing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -32,6 +32,12 @@ impl CorpusMetadataIndex {
             walk_manifests(root, root, &mut out);
         }
         out
+    }
+
+    /// All entries in a fixed order, to tell whether two indexes are equal.
+    pub(crate) fn describe(&self) -> String {
+        let entries: BTreeMap<_, _> = self.by_rel_path.iter().collect();
+        format!("{entries:?}")
     }
 
     pub(crate) fn get(&self, relative_path: &str) -> Option<&CorpusChapterMeta> {

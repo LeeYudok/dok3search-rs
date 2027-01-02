@@ -108,6 +108,9 @@ pub struct ScanReport {
     pub skipped: Vec<SkippedFile>,
 }
 
+/// Decides from the id and the state of a file whether it does not have to be read.
+pub type SkipFile<'a> = dyn FnMut(&DocumentId, &fs::Metadata) -> bool + 'a;
+
 /// Scans a local directory tree deterministically for Markdown sources.
 #[derive(Debug, Clone)]
 pub struct LocalFileConnector {
@@ -139,6 +142,12 @@ impl LocalFileConnector {
     /// Walks `root_dir` in sorted order, collecting eligible files and recording size skips.
     /// Hidden entries (`.`-prefixed) and symbolic links (including `root_dir` itself) are rejected or excluded.
     pub fn scan(&self) -> Result<ScanReport, Dok3Error> {
+        self.scan_except(&mut |_, _| false)
+    }
+
+    /// Like [`Self::scan`], but asks `skip` before it reads a file and leaves the file out
+    /// of the report if the answer is `true`.
+    pub fn scan_except(&self, skip: &mut SkipFile<'_>) -> Result<ScanReport, Dok3Error> {
         let root = &self.config.root_dir;
         let root_meta = match fs::symlink_metadata(root) {
             Ok(m) => m,
@@ -169,11 +178,16 @@ impl LocalFileConnector {
         }
 
         let mut report = ScanReport::default();
-        self.walk_dir(root, &mut report)?;
+        self.walk_dir(root, skip, &mut report)?;
         Ok(report)
     }
 
-    fn walk_dir(&self, dir: &Path, report: &mut ScanReport) -> Result<(), Dok3Error> {
+    fn walk_dir(
+        &self,
+        dir: &Path,
+        skip: &mut SkipFile<'_>,
+        report: &mut ScanReport,
+    ) -> Result<(), Dok3Error> {
         let mut entries = fs::read_dir(dir)
             .map_err(|e| {
                 Dok3Error::Storage(format!("failed to read dir '{}': {e}", dir.display()))
@@ -200,15 +214,20 @@ impl LocalFileConnector {
             }
             let path = entry.path();
             if file_type.is_dir() {
-                self.walk_dir(&path, report)?;
+                self.walk_dir(&path, skip, report)?;
             } else if file_type.is_file() {
-                self.collect_file(&path, report)?;
+                self.collect_file(&path, skip, report)?;
             }
         }
         Ok(())
     }
 
-    fn collect_file(&self, path: &Path, report: &mut ScanReport) -> Result<(), Dok3Error> {
+    fn collect_file(
+        &self,
+        path: &Path,
+        skip: &mut SkipFile<'_>,
+        report: &mut ScanReport,
+    ) -> Result<(), Dok3Error> {
         let Some(ext) = path
             .extension()
             .and_then(|s| s.to_str())
@@ -233,6 +252,10 @@ impl LocalFileConnector {
         }
 
         let relative_path = normalize_relative(&self.config.root_dir, path)?;
+        let document_id = DocumentId::new(format!("{}:{}", self.config.source_id, relative_path));
+        if skip(&document_id, &lmeta) {
+            return Ok(());
+        }
         let file = File::open(path).map_err(|e| {
             Dok3Error::Storage(format!("failed to open file '{}': {e}", path.display()))
         })?;
@@ -257,7 +280,6 @@ impl LocalFileConnector {
             .and_then(|s| s.to_str())
             .unwrap_or(relative_path.as_str())
             .to_string();
-        let document_id = DocumentId::new(format!("{}:{}", self.config.source_id, relative_path));
 
         report.files.push(ScannedFile {
             document_id,
