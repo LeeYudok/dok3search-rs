@@ -1216,3 +1216,69 @@ fn quoted_phrases_match_words_in_a_row_only() {
     let response = search(&index, &public, r#""of a pool""#);
     assert!(response.hits[0].snippet.contains("of a pool"));
 }
+
+#[test]
+fn sentence_finds_documents_with_a_good_part_of_its_words() {
+    let index = TantivyIndex::create_in_ram(GenerationId::new("gen-sentence")).unwrap();
+    for (id, title, body) in [
+        (
+            "all",
+            "Jobs",
+            "Limit the number of jobs that run at the same time.",
+        ),
+        ("some", "Concurrency", "Limiting a job: one run per group."),
+        (
+            "one",
+            "Time zones",
+            "How to set the time and the same number for the clock.",
+        ),
+        ("none", "Colors", "How do I make the sky blue?"),
+        ("filler1", "a", "run time"),
+        ("filler2", "b", "run time"),
+        ("filler3", "c", "run time"),
+        ("session", "세션", "서버는 세션을 쿠키로 확인한다."),
+    ] {
+        index
+            .upsert_document(&sample_doc(
+                id,
+                title,
+                "",
+                body,
+                "guide",
+                "en",
+                "src",
+                "tag",
+                AclScope::Public,
+            ))
+            .unwrap();
+    }
+    index.commit_and_reload(None).unwrap();
+    let found = |query: &str, fuzzy: bool| {
+        let request = SearchRequest {
+            query: query.to_string(),
+            fuzzy,
+            ..SearchRequest::default()
+        };
+        let response = index
+            .search(&Principal::anonymous_public(), &request)
+            .unwrap();
+        assert_eq!(response.total_hits, response.hits.len());
+        response
+            .hits
+            .iter()
+            .map(|hit| hit.document_id.as_str().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    // "limiting" and "job" are other forms of the words; "how do I" finds nothing.
+    let hits = found("how do I limit the concurrent jobs", true);
+    assert!(
+        hits.iter().any(|id| id == "all") && hits.iter().any(|id| id == "some"),
+        "{hits:?}"
+    );
+    assert!(!hits.iter().any(|id| id == "none"), "{hits:?}");
+    assert_eq!(found("limit number of jobs", true)[0], "all");
+    assert_eq!(found("concurency limit", true)[0], "some");
+    assert_eq!(found("세션을 확인한다 알려줘", true), ["session"]);
+    assert!(found("how do I limit the concurrent jobs", false).is_empty());
+}

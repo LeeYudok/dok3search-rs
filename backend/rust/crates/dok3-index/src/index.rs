@@ -8,7 +8,8 @@ use std::sync::{Mutex, RwLock};
 
 use dok3_analyzer::{
     AnalyzeOptions, EMBEDDING_DIM, SectionCandidate, analyze_text, cosine_similarity, embed_text,
-    expand_synonyms, is_chosung_query, select_matched_section_id, word_spans,
+    english_forms, expand_synonyms, is_chosung_query, is_english_phrasing,
+    select_matched_section_id, word_spans,
 };
 use dok3_core::Dok3Error;
 use dok3_domain::{
@@ -17,17 +18,19 @@ use dok3_domain::{
     SearchRequest, SearchResponse, SearchSnapshotMeta, SearchSort, SectionId, Sequence, SourceId,
     TopicCount, svcid_of,
 };
-use tantivy::collector::{Count, TopDocs};
+use tantivy::collector::TopDocs;
 use tantivy::directory::MmapDirectory;
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, EmptyQuery, FuzzyTermQuery, Occur, PhrasePrefixQuery,
     PhraseQuery, Query, TermQuery,
 };
-use tantivy::schema::{IndexRecordOption, Schema};
+use tantivy::schema::{Field, IndexRecordOption, Schema};
 use tantivy::{
     Directory, Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, Term,
 };
 
+use crate::any_words::AnyWordsQuery;
+use crate::matches::{MatchCollector, Matches};
 use crate::schema::{
     IndexFields, SCHEMA_VERSION, StoredHitMeta, build_schema, is_identifier_char, read_stored_str,
     register_tokenizers, to_tantivy_document,
@@ -42,10 +45,30 @@ const WRITER_HEAP_BYTES: usize = 128_000_000;
 const META_FILE: &str = "meta.json";
 const MANAGED_FILE: &str = ".managed.json";
 
+/// Ranks another inflection of a word below the word itself.
+const FORM_BOOST: f32 = 0.8;
+/// For words such as "how" and "the" in a sentence.
+const PHRASING_BOOST: f32 = 0.5;
 /// How many words an open-ended phrase may end in.
 const MAX_PHRASE_ENDINGS: u32 = 1024;
 
 type QueryClause = (Occur, Box<dyn Query>);
+
+/// What one run of a query finds.
+struct Evaluated {
+    /// With the category and topic filters.
+    query: BooleanQuery,
+    total_unfiltered: usize,
+    category_counts: Vec<CategoryCount>,
+    topic_counts: Vec<TopicCount>,
+    total: usize,
+    top_docs: Vec<(f32, tantivy::DocAddress)>,
+}
+
+/// Up to this many best documents are collected while counting.
+const MAX_COUNTED_TOP: usize = 1000;
+
+type FieldWeights = [(Field, f32); 6];
 
 const DEFAULT_CATEGORIES: &[(&str, &str)] = &[
     ("guide", "개발 가이드"),
@@ -465,6 +488,16 @@ impl TantivyIndex {
             return (clauses, None);
         }
 
+        // A sentence first finds the documents with a good part of its words. Only when
+        // there are none, all words are required, with typos allowed.
+        if req.fuzzy
+            && !allow_fuzzy
+            && let Some(query) = self.build_sentence_query(&ops.free_query)
+        {
+            clauses.push((Occur::Must, query));
+            return (clauses, None);
+        }
+
         let (combined_q, snippet_q) = self.build_text_query(&ops.free_query, allow_fuzzy);
         clauses.push((Occur::Must, combined_q));
         (clauses, Some(snippet_q))
@@ -505,69 +538,7 @@ impl TantivyIndex {
         let mut seen = HashSet::new();
         let words = word_spans(raw_query)
             .filter(|&(_, _, word)| seen.insert(word))
-            .map(|(_, _, word)| {
-                let analyzed = analyze_text(
-                    word,
-                    AnalyzeOptions {
-                        split_identifiers: true,
-                        char_ngrams: false,
-                    },
-                );
-                let mut terms = analyzed.terms.iter();
-                let first_term = terms.next().expect("nonempty analyzed word");
-                let exact = self.build_term_query(first_term);
-                let mut word_alts = vec![exact];
-
-                for syn in expand_synonyms(first_term) {
-                    word_alts.push(Box::new(BoostQuery::new(self.build_term_query(&syn), 0.45)));
-                }
-                if fuzzy && first_term.chars().count() >= 4 {
-                    word_alts.push(Box::new(BoostQuery::new(
-                        Box::new(FuzzyTermQuery::new_prefix(
-                            Term::from_field_text(self.fields.title, first_term),
-                            1,
-                            true,
-                        )),
-                        0.35,
-                    )));
-                    word_alts.push(Box::new(BoostQuery::new(
-                        Box::new(FuzzyTermQuery::new_prefix(
-                            Term::from_field_text(self.fields.body, first_term),
-                            1,
-                            true,
-                        )),
-                        0.25,
-                    )));
-                }
-
-                // A particle-stripped compound stem (e.g. 설계검토및보완결과 from
-                // 설계검토및보완결과를) may never appear as a document token when
-                // the text is spaced; its segmented parts are required instead.
-                let rest: Vec<&String> = terms.collect();
-                let components: Vec<_> = rest
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, term)| {
-                        !(*i == 0
-                            && rest.len() >= 3
-                            && term.chars().count() >= 4
-                            && word.to_lowercase().starts_with(term.as_str())
-                            && rest.len() > 1)
-                    })
-                    .map(|(_, term)| self.build_term_query(term))
-                    .collect();
-                if !components.is_empty() {
-                    word_alts.push(Box::new(BoostQuery::new(
-                        Box::new(BooleanQuery::intersection(components)),
-                        0.6,
-                    )));
-                }
-                if word_alts.len() == 1 {
-                    word_alts.pop().expect("single alt")
-                } else {
-                    Box::new(BooleanQuery::union(word_alts)) as Box<dyn Query>
-                }
-            })
+            .map(|(_, _, word)| self.build_word_query(word, fuzzy, self.term_weights()))
             .collect();
         let snippet = BooleanQuery::intersection(words);
         let mut alternatives = vec![Box::new(snippet.clone()) as Box<dyn Query>];
@@ -596,6 +567,171 @@ impl TantivyIndex {
             Box::new(BooleanQuery::union(alternatives)),
             Box::new(snippet),
         )
+    }
+
+    /// Matches documents with a good part of the words of a sentence. `None` for a query
+    /// with fewer than two words that mean something.
+    fn build_sentence_query(&self, raw_query: &str) -> Option<Box<dyn Query>> {
+        if is_chosung_query(raw_query) {
+            return None;
+        }
+        let weights = self.sentence_weights();
+        let searcher = self.reader.searcher();
+        let documents = searcher.num_docs() as f32;
+        let mut seen = HashSet::new();
+        let mut words: Vec<(Box<dyn Query>, f32)> = Vec::new();
+        let mut optional: Vec<Box<dyn Query>> = Vec::new();
+        for (_, _, word) in word_spans(raw_query) {
+            let lower = word.to_lowercase();
+            if !seen.insert(lower.clone()) {
+                continue;
+            }
+            if is_english_phrasing(&lower) {
+                let query = Self::build_weighted_query(&lower, weights);
+                optional.push(Box::new(BoostQuery::new(query, PHRASING_BOOST)));
+                continue;
+            }
+            let mut alternatives = vec![self.build_word_query(word, false, weights)];
+            let mut frequency = self.word_frequency(&searcher, word);
+            for form in english_forms(&lower) {
+                let count = self.term_frequency(&searcher, &form);
+                if count > 0 {
+                    frequency += count;
+                    let query = Self::build_weighted_query(&form, weights);
+                    alternatives.push(Box::new(BoostQuery::new(query, FORM_BOOST)));
+                }
+            }
+            if frequency == 0 && expand_synonyms(&lower).is_empty() {
+                alternatives.extend(self.build_similar_query(&lower));
+            }
+            // Rare words weigh more.
+            let frequency = (frequency as f32).min(documents);
+            let weight = (1.0 + (documents - frequency + 0.5) / (frequency + 0.5)).ln();
+            words.push((Box::new(BooleanQuery::union(alternatives)), weight));
+        }
+        if words.len() < 2 {
+            return None;
+        }
+        Some(Box::new(AnyWordsQuery::new(words, optional)))
+    }
+
+    /// About how many documents contain `word`, as it is or by its parts.
+    fn word_frequency(&self, searcher: &Searcher, word: &str) -> u64 {
+        let analyzed = analyze_text(
+            word,
+            AnalyzeOptions {
+                split_identifiers: true,
+                char_ngrams: false,
+            },
+        );
+        let mut counts = analyzed
+            .terms
+            .iter()
+            .map(|term| self.term_frequency(searcher, term));
+        let whole = counts.next().unwrap_or(0);
+        whole + counts.min().unwrap_or(0)
+    }
+
+    fn term_frequency(&self, searcher: &Searcher, term: &str) -> u64 {
+        [self.fields.body, self.fields.title, self.fields.symbols]
+            .into_iter()
+            .map(|field| {
+                searcher
+                    .doc_freq(&Term::from_field_text(field, term))
+                    .unwrap_or(0)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Words within one or two edits of a word that the index does not have.
+    fn build_similar_query(&self, word: &str) -> Option<Box<dyn Query>> {
+        let length = word.chars().count();
+        if length < 4 {
+            return None;
+        }
+        let distance = if length >= 7 { 2 } else { 1 };
+        let matches = [
+            (self.fields.symbols, 3.0),
+            (self.fields.title, 4.0),
+            (self.fields.body, 6.0),
+        ]
+        .into_iter()
+        .map(|(field, boost)| {
+            let term = Term::from_field_text(field, word);
+            Box::new(BoostQuery::new(
+                Box::new(FuzzyTermQuery::new(term, distance, true)),
+                boost,
+            )) as Box<dyn Query>
+        })
+        .collect();
+        Some(Box::new(BooleanQuery::union(matches)))
+    }
+
+    /// Matches one word: as it is, its synonyms, or all of its parts.
+    fn build_word_query(&self, word: &str, fuzzy: bool, weights: FieldWeights) -> Box<dyn Query> {
+        let term_query = |term: &str| Self::build_weighted_query(term, weights);
+        let analyzed = analyze_text(
+            word,
+            AnalyzeOptions {
+                split_identifiers: true,
+                char_ngrams: false,
+            },
+        );
+        let mut terms = analyzed.terms.iter();
+        let first_term = terms.next().expect("nonempty analyzed word");
+        let exact = term_query(first_term);
+        let mut word_alts = vec![exact];
+
+        for syn in expand_synonyms(first_term) {
+            word_alts.push(Box::new(BoostQuery::new(term_query(&syn), 0.45)));
+        }
+        if fuzzy && first_term.chars().count() >= 4 {
+            word_alts.push(Box::new(BoostQuery::new(
+                Box::new(FuzzyTermQuery::new_prefix(
+                    Term::from_field_text(self.fields.title, first_term),
+                    1,
+                    true,
+                )),
+                0.35,
+            )));
+            word_alts.push(Box::new(BoostQuery::new(
+                Box::new(FuzzyTermQuery::new_prefix(
+                    Term::from_field_text(self.fields.body, first_term),
+                    1,
+                    true,
+                )),
+                0.25,
+            )));
+        }
+
+        // A particle-stripped compound stem (e.g. 설계검토및보완결과 from
+        // 설계검토및보완결과를) may never appear as a document token when
+        // the text is spaced; its segmented parts are required instead.
+        let rest: Vec<&String> = terms.collect();
+        let components: Vec<_> = rest
+            .iter()
+            .enumerate()
+            .filter(|(i, term)| {
+                !(*i == 0
+                    && rest.len() >= 3
+                    && term.chars().count() >= 4
+                    && word.to_lowercase().starts_with(term.as_str())
+                    && rest.len() > 1)
+            })
+            .map(|(_, term)| term_query(term))
+            .collect();
+        if !components.is_empty() {
+            word_alts.push(Box::new(BoostQuery::new(
+                Box::new(BooleanQuery::intersection(components)),
+                0.6,
+            )));
+        }
+        if word_alts.len() == 1 {
+            word_alts.pop().expect("single alt")
+        } else {
+            Box::new(BooleanQuery::union(word_alts)) as Box<dyn Query>
+        }
     }
 
     /// Matches documents with the words of `phrase` in a row in one field. Case and
@@ -650,16 +786,36 @@ impl TantivyIndex {
         Box::new(BooleanQuery::union(matches))
     }
 
-    fn build_term_query(&self, term: &str) -> Box<dyn Query> {
-        let fields = [
+    /// Field weights of a sentence. Its words are common, so a title with one of them
+    /// says less than a text with most of them.
+    fn sentence_weights(&self) -> FieldWeights {
+        [
+            (self.fields.symbols, 3.0),
+            (self.fields.title, 4.0),
+            (self.fields.path_text, 2.0),
+            (self.fields.tags_text, 2.5),
+            (self.fields.summary, 1.5),
+            (self.fields.body, 6.0),
+        ]
+    }
+
+    fn term_weights(&self) -> FieldWeights {
+        [
             (self.fields.symbols, 3.5),
             (self.fields.title, 3.0),
             (self.fields.path_text, 2.5),
             (self.fields.tags_text, 2.0),
             (self.fields.summary, 1.5),
             (self.fields.body, 1.0),
-        ];
-        let matches = fields
+        ]
+    }
+
+    fn build_term_query(&self, term: &str) -> Box<dyn Query> {
+        Self::build_weighted_query(term, self.term_weights())
+    }
+
+    fn build_weighted_query(term: &str, weights: FieldWeights) -> Box<dyn Query> {
+        let matches = weights
             .into_iter()
             .map(|(field, boost)| {
                 Box::new(BoostQuery::new(
@@ -674,60 +830,92 @@ impl TantivyIndex {
         Box::new(BooleanQuery::union(matches))
     }
 
-    fn compute_category_counts(
+    /// Runs the text query once: counts the matches by category and topic, and finds the
+    /// best `top` documents under the active filters.
+    fn evaluate(
         &self,
         searcher: &Searcher,
-        base_clauses: &[(Occur, Box<dyn Query>)],
-    ) -> Result<Vec<CategoryCount>, Dok3Error> {
-        let mut counts = Vec::with_capacity(DEFAULT_CATEGORIES.len());
-        for &(id, label) in DEFAULT_CATEGORIES {
-            let mut cat_clauses = clone_clauses(base_clauses);
-            cat_clauses.push((
-                Occur::Must,
-                Box::new(TermQuery::new(
-                    Term::from_field_text(self.fields.category, id),
-                    IndexRecordOption::Basic,
-                )),
-            ));
-            let cat_query = BooleanQuery::new(cat_clauses);
-            let count = searcher
-                .search(&cat_query, &Count)
-                .map_err(|e| Dok3Error::Index(format!("category count search failed: {e}")))?;
-            counts.push(CategoryCount {
-                id: id.to_string(),
-                label: label.to_string(),
-                count,
-            });
-        }
-        Ok(counts)
-    }
+        base_clauses: Vec<QueryClause>,
+        category: Option<&str>,
+        topic: Option<&str>,
+        top: usize,
+    ) -> Result<Evaluated, Dok3Error> {
+        let fail = |e: tantivy::TantivyError| Dok3Error::Index(format!("search failed: {e}"));
+        let narrow = |matches: &Matches, field: Field, value: &str| {
+            matches
+                .with_term(searcher, &Term::from_field_text(field, value))
+                .map_err(fail)
+        };
+        let filters: Vec<Term> = [(self.fields.category, category), (self.fields.topic, topic)]
+            .into_iter()
+            .filter_map(|(field, value)| Some(Term::from_field_text(field, value?)))
+            .collect();
+        let base_query = BooleanQuery::new(clone_clauses(&base_clauses));
+        let collect_top = || TopDocs::with_limit(top.max(1)).order_by_score();
 
-    fn compute_topic_counts(
-        &self,
-        searcher: &Searcher,
-        clauses_with_category: &[(Occur, Box<dyn Query>)],
-    ) -> Result<Vec<TopicCount>, Dok3Error> {
-        let mut counts = Vec::with_capacity(DEFAULT_TOPICS.len());
-        for &(id, label) in DEFAULT_TOPICS {
-            let mut topic_clauses = clone_clauses(clauses_with_category);
-            topic_clauses.push((
+        let (base, mut top_docs) = if top > 0 && filters.is_empty() {
+            searcher
+                .search(&base_query, &(MatchCollector, collect_top()))
+                .map_err(fail)?
+        } else {
+            (
+                Matches::find(searcher, &base_query).map_err(fail)?,
+                Vec::new(),
+            )
+        };
+        let category_counts = DEFAULT_CATEGORIES
+            .iter()
+            .map(|&(id, label)| {
+                Ok(CategoryCount {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                    count: narrow(&base, self.fields.category, id)?.len(),
+                })
+            })
+            .collect::<Result<_, Dok3Error>>()?;
+        let total_unfiltered = base.len();
+        let in_category = match category {
+            Some(category) => narrow(&base, self.fields.category, category)?,
+            None => base,
+        };
+        let topic_counts = if category == Some("guide") || topic.is_some() {
+            DEFAULT_TOPICS
+                .iter()
+                .map(|&(id, label)| {
+                    Ok(TopicCount {
+                        id: id.to_string(),
+                        label: label.to_string(),
+                        count: narrow(&in_category, self.fields.topic, id)?.len(),
+                    })
+                })
+                .collect::<Result<_, Dok3Error>>()?
+        } else {
+            Vec::new()
+        };
+        let total = match topic {
+            Some(topic) => narrow(&in_category, self.fields.topic, topic)?.len(),
+            None => in_category.len(),
+        };
+
+        let mut clauses = base_clauses;
+        for term in &filters {
+            clauses.push((
                 Occur::Must,
-                Box::new(TermQuery::new(
-                    Term::from_field_text(self.fields.topic, id),
-                    IndexRecordOption::Basic,
-                )),
+                Box::new(TermQuery::new(term.clone(), IndexRecordOption::Basic)),
             ));
-            let topic_query = BooleanQuery::new(topic_clauses);
-            let count = searcher
-                .search(&topic_query, &Count)
-                .map_err(|e| Dok3Error::Index(format!("topic count search failed: {e}")))?;
-            counts.push(TopicCount {
-                id: id.to_string(),
-                label: label.to_string(),
-                count,
-            });
         }
-        Ok(counts)
+        let query = BooleanQuery::new(clauses);
+        if top > 0 && total > 0 && !filters.is_empty() {
+            top_docs = searcher.search(&query, &collect_top()).map_err(fail)?;
+        }
+        Ok(Evaluated {
+            query,
+            total_unfiltered,
+            category_counts,
+            topic_counts,
+            total,
+            top_docs,
+        })
     }
 
     fn load_hits(
@@ -848,14 +1036,6 @@ impl SearchPort for TantivyIndex {
                 .map_err(|_| Dok3Error::Internal("snapshot lock poisoned".to_string()))?;
             (self.reader.searcher(), snap_guard.clone())
         };
-        let (base_clauses, _) = self.build_base_clauses(&effective_scopes, &req, true, false);
-        let base_query = BooleanQuery::new(clone_clauses(&base_clauses));
-
-        let mut total_unfiltered_hits = searcher
-            .search(&base_query, &Count)
-            .map_err(|e| Dok3Error::Index(format!("count search failed: {e}")))?;
-        let mut category_counts = self.compute_category_counts(&searcher, &base_clauses)?;
-
         let active_category = req
             .filters
             .category
@@ -869,75 +1049,6 @@ impl SearchPort for TantivyIndex {
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .map(str::to_lowercase);
-
-        let mut category_clauses = base_clauses;
-        if let Some(cat) = active_category {
-            category_clauses.push((
-                Occur::Must,
-                Box::new(TermQuery::new(
-                    Term::from_field_text(self.fields.category, cat),
-                    IndexRecordOption::Basic,
-                )),
-            ));
-        }
-
-        let mut topic_counts = if active_category == Some("guide") || active_topic.is_some() {
-            self.compute_topic_counts(&searcher, &category_clauses)?
-        } else {
-            Vec::new()
-        };
-
-        let mut visible_clauses = category_clauses;
-        if let Some(topic) = active_topic.as_deref() {
-            visible_clauses.push((
-                Occur::Must,
-                Box::new(TermQuery::new(
-                    Term::from_field_text(self.fields.topic, topic),
-                    IndexRecordOption::Basic,
-                )),
-            ));
-        }
-        let mut visible_query = BooleanQuery::new(visible_clauses);
-
-        // Fuzzy typo fallback runs only when exact/synonym/ngram matching produces zero hits.
-        if req.fuzzy
-            && !query_trimmed.is_empty()
-            && searcher
-                .search(&visible_query, &Count)
-                .map_err(|e| Dok3Error::Index(format!("visible count check failed: {e}")))?
-                == 0
-        {
-            let (fuzzy_base, _) = self.build_base_clauses(&effective_scopes, &req, true, true);
-            let fuzzy_base_q = BooleanQuery::new(clone_clauses(&fuzzy_base));
-            total_unfiltered_hits = searcher
-                .search(&fuzzy_base_q, &Count)
-                .map_err(|e| Dok3Error::Index(format!("fuzzy count search failed: {e}")))?;
-            category_counts = self.compute_category_counts(&searcher, &fuzzy_base)?;
-            let mut fuzzy_cat_clauses = fuzzy_base;
-            if let Some(cat) = active_category {
-                fuzzy_cat_clauses.push((
-                    Occur::Must,
-                    Box::new(TermQuery::new(
-                        Term::from_field_text(self.fields.category, cat),
-                        IndexRecordOption::Basic,
-                    )),
-                ));
-            }
-            if active_category == Some("guide") || active_topic.is_some() {
-                topic_counts = self.compute_topic_counts(&searcher, &fuzzy_cat_clauses)?;
-            }
-            let mut fuzzy_visible_clauses = fuzzy_cat_clauses;
-            if let Some(topic) = active_topic.as_deref() {
-                fuzzy_visible_clauses.push((
-                    Occur::Must,
-                    Box::new(TermQuery::new(
-                        Term::from_field_text(self.fields.topic, topic),
-                        IndexRecordOption::Basic,
-                    )),
-                ));
-            }
-            visible_query = BooleanQuery::new(fuzzy_visible_clauses);
-        }
 
         let date_from = req
             .filters
@@ -957,6 +1068,37 @@ impl SearchPort for TantivyIndex {
             || req.search_mode != SearchMode::Keyword;
 
         let limit = req.limit;
+        // Pages further back are fetched on their own once the number of pages is known.
+        let wanted = req.page.saturating_mul(limit);
+        let top = if needs_post_process || wanted > MAX_COUNTED_TOP {
+            0
+        } else {
+            wanted
+        };
+        let evaluate = |allow_typos: bool| {
+            let (clauses, _) = self.build_base_clauses(&effective_scopes, &req, true, allow_typos);
+            self.evaluate(
+                &searcher,
+                clauses,
+                active_category,
+                active_topic.as_deref(),
+                top,
+            )
+        };
+        let mut found = evaluate(false)?;
+        // Typos are allowed only when nothing else matches.
+        if req.fuzzy && !query_trimmed.is_empty() && found.total == 0 {
+            found = evaluate(true)?;
+        }
+        let Evaluated {
+            query: visible_query,
+            total_unfiltered: total_unfiltered_hits,
+            category_counts,
+            topic_counts,
+            total: visible_total,
+            mut top_docs,
+        } = found;
+
         // Sections and snippets are picked by the text itself, phrases first.
         let phrases = dok3_domain::parse_query_operators(&query_trimmed).phrases;
         let shown_query = if phrases.is_empty() {
@@ -974,9 +1116,7 @@ impl SearchPort for TantivyIndex {
 
         let (total_hits, total_pages, page, hits, tag_facets, source_facets) =
             if !needs_post_process {
-                let total_hits = searcher
-                    .search(&visible_query, &Count)
-                    .map_err(|e| Dok3Error::Index(format!("visible count search failed: {e}")))?;
+                let total_hits = visible_total;
                 let total_pages = if total_hits == 0 {
                     0
                 } else {
@@ -988,7 +1128,10 @@ impl SearchPort for TantivyIndex {
                     req.page.clamp(1, total_pages)
                 };
                 let offset = (page - 1) * limit;
-                let top_docs = if total_hits == 0 {
+                let top_docs = if top > 0 {
+                    top_docs.truncate(offset + limit);
+                    top_docs.split_off(offset.min(top_docs.len()))
+                } else if total_hits == 0 {
                     Vec::new()
                 } else {
                     searcher

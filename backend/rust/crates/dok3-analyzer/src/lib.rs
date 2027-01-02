@@ -2,6 +2,7 @@
 
 pub mod chosung;
 pub mod embedding;
+mod english;
 mod identifier;
 pub mod kodic;
 mod korean;
@@ -13,6 +14,7 @@ use std::collections::HashSet;
 
 pub use chosung::{extract_chosung, is_chosung_query};
 pub use embedding::{EMBEDDING_DIM, cosine_similarity, embed_text};
+pub use english::{english_forms, is_english_phrasing};
 pub use ngram::generate_char_ngrams;
 pub use profile::{
     AnalyzerConfig, AnalyzerEngine, AnalyzerProfile, AnalyzerRuntimeInfo, BUILTIN_ANALYZER_VERSION,

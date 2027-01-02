@@ -1,6 +1,8 @@
 //! Tantivy schema, custom tokenizers, and reader/writer index adapter (P1-3).
 
+mod any_words;
 mod index;
+mod matches;
 mod schema;
 mod tokenizer;
 
