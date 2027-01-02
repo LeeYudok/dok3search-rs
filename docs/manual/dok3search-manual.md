@@ -212,8 +212,8 @@ dok3search는 외부 네트워크가 없는 환경을 전제로 한다.
 ```text
 <DOK3_DATA_DIR>/
   storage/
-    documents.json            문서 메타데이터
-    journal.jsonl             변경 일지(추가·수정·삭제 순번)
+    meta.db                   문서 메타데이터와 본문, 변경 일지(추가·수정·삭제 순번)
+    classifications.db        문서 분류와, 이미 처리한 파일의 상태
     objects/                  원본 파일 사본
   generations/
     generation_state.json     세대 상태와 활성 세대

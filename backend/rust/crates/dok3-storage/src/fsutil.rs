@@ -12,6 +12,39 @@ use dok3_core::Dok3Error;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const RENAME_RETRY_DELAYS_MS: [u64; 4] = [10, 20, 40, 80];
 
+/// Identifies the state of a file, so that equal stamps mean unchanged content. `None`
+/// for a file touched in the last seconds: it may change again within the same clock tick.
+#[must_use]
+pub fn file_stamp(meta: &std::fs::Metadata) -> Option<String> {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    const SETTLED: Duration = Duration::from_secs(2);
+    let modified = meta.modified().ok()?;
+    #[cfg(unix)]
+    let (changed, id) = {
+        use std::os::unix::fs::MetadataExt;
+        // Unlike the modification time, programs cannot set this one.
+        let since_epoch = Duration::new(
+            u64::try_from(meta.ctime()).ok()?,
+            u32::try_from(meta.ctime_nsec()).ok()?,
+        );
+        (
+            UNIX_EPOCH + since_epoch,
+            format!("{}:{}", meta.dev(), meta.ino()),
+        )
+    };
+    #[cfg(not(unix))]
+    let (changed, id) = (meta.created().ok()?, String::new());
+    let settled = |time: SystemTime| time.elapsed().is_ok_and(|age| age >= SETTLED);
+    let nanos = |time: SystemTime| Some(time.duration_since(UNIX_EPOCH).ok()?.as_nanos());
+    (settled(modified) && settled(changed)).then_some(())?;
+    Some(format!(
+        "{}:{}:{}:{id}",
+        meta.len(),
+        nanos(modified)?,
+        nanos(changed)?
+    ))
+}
+
 pub(crate) fn storage_err(context: &str, err: impl std::fmt::Display) -> Dok3Error {
     Dok3Error::Storage(format!("{context}: {err}"))
 }

@@ -4,21 +4,23 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use dok3_connectors::SourceConfig;
 use dok3_core::Dok3Error;
 use dok3_domain::{
     ALLOWED_CLASSIFICATION_CATEGORIES, ClassificationSource, Document, DocumentClassification,
-    DocumentId, MAX_CLASSIFICATION_TERMS, Principal, UpdateClassificationRequest,
+    DocumentId, MAX_CLASSIFICATION_TERMS, Principal, SourceId, UpdateClassificationRequest,
     normalize_classification_terms, validate_classification_category,
     validate_classification_summary,
 };
+use dok3_storage::content_revision;
+use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::corpus_meta::CorpusMetadataIndex;
 use crate::llm_classifier::OfflineLlmClassifier;
-use crate::persistence::{atomic_write_bytes, now_ms};
+use crate::persistence::now_ms;
 
 const MAX_RULE_SUMMARY_CHARS: usize = 200;
 
@@ -446,48 +448,201 @@ struct ClassificationDisk {
     pending_index_sync: BTreeSet<String>,
 }
 
-/// Durable storage for document classification (`classifications.json`) and audit trail (`classification_audit.jsonl`).
+/// Durable storage for document classification (`classifications.db`) and audit trail (`classification_audit.jsonl`).
 pub(crate) struct ClassificationStore {
-    path: PathBuf,
+    db: Connection,
     audit_path: PathBuf,
     records: BTreeMap<String, DocumentClassification>,
     pending_index_sync: BTreeSet<String>,
     llm: Option<Arc<OfflineLlmClassifier>>,
-    /// Records changed in memory by a sync pass but not yet on disk.
-    unsaved: bool,
+    /// Ids of records changed in memory by a sync pass but not yet on disk.
+    unsaved: BTreeSet<String>,
     unsaved_audit: Vec<ClassificationAuditEntry>,
-    /// By source id: what this process has already worked through.
+    /// By source id: what has already been worked through.
     processed: HashMap<String, ProcessedSource>,
 }
 
-/// The files of a source whose documents are up to date, as document id to content
-/// hash. Holds only as long as everything else a document is made from stays equal.
+/// The files of a source whose documents are up to date, by document id. Holds only as
+/// long as everything else a document is made from stays equal, see [`processing_basis`].
+#[derive(Default)]
 struct ProcessedSource {
-    config: SourceConfig,
-    corpus: CorpusMetadataIndex,
-    hashes: HashMap<String, String>,
+    basis: String,
+    files: HashMap<String, ProcessedFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProcessedFile {
+    pub(crate) content_hash: String,
+    /// Equal as long as the file has not been touched. `None` if that cannot be told.
+    pub(crate) stamp: Option<String>,
+}
+
+/// Identifies what a document is made from apart from its file: the settings of the
+/// source, the manifests next to the files, and this program.
+pub(crate) fn processing_basis(config: &SourceConfig, corpus: &CorpusMetadataIndex) -> String {
+    static PROGRAM: OnceLock<String> = OnceLock::new();
+    let program = PROGRAM.get_or_init(|| {
+        let file = std::env::current_exe().and_then(fs::metadata).ok();
+        let state = file.and_then(|meta| Some((meta.len(), meta.modified().ok()?)));
+        // An unknown program never equals an earlier one.
+        state.map_or_else(
+            || format!("{}:{}", std::process::id(), now_ms()),
+            |state| format!("{state:?}"),
+        )
+    });
+    let inputs = format!("{program}\n{config:?}\n{}", corpus.describe());
+    content_revision(inputs.as_bytes()).as_str().to_string()
+}
+
+fn db_err(err: rusqlite::Error) -> String {
+    format!("classifications.db: {err}")
+}
+
+fn forget_processed(tx: &Transaction<'_>, document_id: &str) -> Result<(), String> {
+    tx.execute(
+        "DELETE FROM processed_files WHERE document_id = ?1",
+        [document_id],
+    )
+    .map(|_| ())
+    .map_err(db_err)
+}
+
+/// Stores records and marks them as not yet in the search index.
+fn put_records<'a>(
+    tx: &Transaction<'_>,
+    records: impl Iterator<Item = &'a DocumentClassification>,
+) -> Result<(), String> {
+    let mut put = tx
+        .prepare("INSERT OR REPLACE INTO classifications (id, record_json) VALUES (?1, ?2)")
+        .map_err(db_err)?;
+    let mut mark = tx
+        .prepare("INSERT OR IGNORE INTO pending_index_sync (id) VALUES (?1)")
+        .map_err(db_err)?;
+    for record in records {
+        let id = record.document_id.as_str();
+        let json = serde_json::to_string(record)
+            .map_err(|err| format!("failed to serialize classification: {err}"))?;
+        put.execute([id, &json]).map_err(db_err)?;
+        mark.execute([id]).map_err(db_err)?;
+    }
+    Ok(())
 }
 
 impl ClassificationStore {
     pub(crate) fn open(storage_dir: &Path) -> Result<Self, String> {
-        let path = storage_dir.join("classifications.json");
-        let audit_path = storage_dir.join("classification_audit.jsonl");
-        let disk = match fs::read(&path) {
-            Ok(raw) => serde_json::from_slice::<ClassificationDisk>(&raw)
-                .map_err(|err| format!("failed to decode {}: {err}", path.display()))?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => ClassificationDisk::default(),
-            Err(err) => return Err(format!("failed to read {}: {err}", path.display())),
-        };
-        Ok(Self {
-            path,
-            audit_path,
-            records: disk.records,
-            pending_index_sync: disk.pending_index_sync,
+        fs::create_dir_all(storage_dir)
+            .map_err(|err| format!("failed to create '{}': {err}", storage_dir.display()))?;
+        let db = Connection::open(storage_dir.join("classifications.db")).map_err(db_err)?;
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA busy_timeout = 5000;
+             CREATE TABLE IF NOT EXISTS classifications (
+                 id TEXT PRIMARY KEY,
+                 record_json TEXT NOT NULL
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS pending_index_sync (id TEXT PRIMARY KEY) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS processed_sources (
+                 source_id TEXT PRIMARY KEY,
+                 basis TEXT NOT NULL
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS processed_files (
+                 document_id TEXT PRIMARY KEY,
+                 source_id TEXT NOT NULL,
+                 content_hash TEXT NOT NULL,
+                 stamp TEXT
+             ) WITHOUT ROWID;",
+        )
+        .map_err(db_err)?;
+        let mut store = Self {
+            db,
+            audit_path: storage_dir.join("classification_audit.jsonl"),
+            records: BTreeMap::new(),
+            pending_index_sync: BTreeSet::new(),
             llm: None,
-            unsaved: false,
+            unsaved: BTreeSet::new(),
             unsaved_audit: Vec::new(),
             processed: HashMap::new(),
-        })
+        };
+        store.load()?;
+        if store.records.is_empty() {
+            store.import_json(&storage_dir.join("classifications.json"))?;
+        }
+        Ok(store)
+    }
+
+    fn load(&mut self) -> Result<(), String> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT id, record_json FROM classifications")
+            .map_err(db_err)?;
+        let mut rows = stmt.query([]).map_err(db_err)?;
+        while let Some(row) = rows.next().map_err(db_err)? {
+            let id: String = row.get(0).map_err(db_err)?;
+            let json: String = row.get(1).map_err(db_err)?;
+            let record = serde_json::from_str(&json)
+                .map_err(|err| format!("failed to decode classification of '{id}': {err}"))?;
+            self.records.insert(id, record);
+        }
+        self.pending_index_sync = self
+            .db
+            .prepare("SELECT id FROM pending_index_sync")
+            .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
+            .map_err(db_err)?;
+
+        let mut stmt = self
+            .db
+            .prepare("SELECT source_id, basis FROM processed_sources")
+            .map_err(db_err)?;
+        let mut rows = stmt.query([]).map_err(db_err)?;
+        while let Some(row) = rows.next().map_err(db_err)? {
+            let basis = row.get(1).map_err(db_err)?;
+            let files = HashMap::new();
+            self.processed.insert(
+                row.get(0).map_err(db_err)?,
+                ProcessedSource { basis, files },
+            );
+        }
+        let mut stmt = self
+            .db
+            .prepare("SELECT source_id, document_id, content_hash, stamp FROM processed_files")
+            .map_err(db_err)?;
+        let mut rows = stmt.query([]).map_err(db_err)?;
+        while let Some(row) = rows.next().map_err(db_err)? {
+            let source_id: String = row.get(0).map_err(db_err)?;
+            if let Some(source) = self.processed.get_mut(&source_id) {
+                let file = ProcessedFile {
+                    content_hash: row.get(2).map_err(db_err)?,
+                    stamp: row.get(3).map_err(db_err)?,
+                };
+                source.files.insert(row.get(1).map_err(db_err)?, file);
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes over the file that earlier versions rewrote as a whole for every change.
+    fn import_json(&mut self, path: &Path) -> Result<(), String> {
+        let raw = match fs::read(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(format!("failed to read {}: {err}", path.display())),
+        };
+        let disk = serde_json::from_slice::<ClassificationDisk>(&raw)
+            .map_err(|err| format!("failed to decode {}: {err}", path.display()))?;
+        let tx = self.db.transaction().map_err(db_err)?;
+        put_records(&tx, disk.records.values())?;
+        tx.execute("DELETE FROM pending_index_sync", [])
+            .map_err(db_err)?;
+        for id in &disk.pending_index_sync {
+            tx.execute("INSERT INTO pending_index_sync (id) VALUES (?1)", [id])
+                .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        self.records = disk.records;
+        self.pending_index_sync = disk.pending_index_sync;
+        let _ = fs::rename(path, path.with_extension("json.migrated"));
+        Ok(())
     }
 
     pub(crate) fn with_llm_classifier(mut self, llm: Option<Arc<OfflineLlmClassifier>>) -> Self {
@@ -495,37 +650,63 @@ impl ClassificationStore {
         self
     }
 
-    /// Takes the files of a source that need no new pass if their content is unchanged.
+    /// Takes the files of a source that need no new pass if they are unchanged.
     /// The caller gives the new list back with [`Self::set_processed`] on success.
     pub(crate) fn take_processed(
         &mut self,
-        config: &SourceConfig,
-        corpus: &CorpusMetadataIndex,
-    ) -> HashMap<String, String> {
+        source_id: &SourceId,
+        basis: &str,
+    ) -> HashMap<String, ProcessedFile> {
         self.processed
-            .remove(config.source_id.as_str())
-            .filter(|known| known.config == *config && known.corpus == *corpus)
-            .map(|known| known.hashes)
+            .remove(source_id.as_str())
+            // A failed model call falls back to rules and is tried again on the next pass.
+            .filter(|known| known.basis == basis && self.llm.is_none())
+            .map(|known| known.files)
             .unwrap_or_default()
     }
 
+    /// Replaces `before`, the list from [`Self::take_processed`], by `files`.
     pub(crate) fn set_processed(
         &mut self,
-        config: SourceConfig,
-        corpus: CorpusMetadataIndex,
-        hashes: HashMap<String, String>,
-    ) {
-        // A failed model call falls back to rules and is tried again on the next pass.
-        if self.llm.is_none() {
-            self.processed.insert(
-                config.source_id.as_str().to_string(),
-                ProcessedSource {
-                    config,
-                    corpus,
-                    hashes,
-                },
-            );
+        source_id: &SourceId,
+        basis: String,
+        before: &HashMap<String, ProcessedFile>,
+        files: HashMap<String, ProcessedFile>,
+    ) -> Result<(), String> {
+        let source = source_id.as_str();
+        let tx = self.db.transaction().map_err(db_err)?;
+        if before.is_empty() || self.llm.is_some() {
+            tx.execute("DELETE FROM processed_files WHERE source_id = ?1", [source])
+                .map_err(db_err)?;
         }
+        if self.llm.is_some() {
+            return tx.commit().map_err(db_err);
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO processed_sources (source_id, basis) VALUES (?1, ?2)",
+            [source, &basis],
+        )
+        .map_err(db_err)?;
+        {
+            let mut put = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO processed_files (source_id, document_id, content_hash, stamp) VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(db_err)?;
+            for (id, file) in &files {
+                if before.get(id) != Some(file) {
+                    put.execute(params![source, id, file.content_hash, file.stamp])
+                        .map_err(db_err)?;
+                }
+            }
+            for id in before.keys().filter(|id| !files.contains_key(*id)) {
+                forget_processed(&tx, id)?;
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        self.processed
+            .insert(source.to_string(), ProcessedSource { basis, files });
+        Ok(())
     }
 
     pub(crate) fn is_manual_locked(&self, id: &DocumentId) -> bool {
@@ -550,10 +731,13 @@ impl ClassificationStore {
         if !self.pending_index_sync.contains(id.as_str()) {
             return Ok(());
         }
-        let mut next_pending = self.pending_index_sync.clone();
-        next_pending.remove(id.as_str());
-        self.persist_state(&self.records, &next_pending)?;
-        self.pending_index_sync = next_pending;
+        self.db
+            .execute(
+                "DELETE FROM pending_index_sync WHERE id = ?1",
+                [id.as_str()],
+            )
+            .map_err(db_err)?;
+        self.pending_index_sync.remove(id.as_str());
         Ok(())
     }
 
@@ -561,9 +745,10 @@ impl ClassificationStore {
         if self.pending_index_sync.is_empty() {
             return Ok(());
         }
-        let next_pending = BTreeSet::new();
-        self.persist_state(&self.records, &next_pending)?;
-        self.pending_index_sync = next_pending;
+        self.db
+            .execute("DELETE FROM pending_index_sync", [])
+            .map_err(db_err)?;
+        self.pending_index_sync.clear();
         Ok(())
     }
 
@@ -581,7 +766,7 @@ impl ClassificationStore {
     }
 
     /// Like [`Self::apply_during_sync`], but the caller must [`Self::flush`] before it
-    /// stores the documents. Saving rewrites the whole file, so a pass does it once.
+    /// stores the documents. A pass saves all its records at once.
     pub(crate) fn apply_during_sync_with_defaults(
         &mut self,
         doc: &mut Document,
@@ -677,17 +862,22 @@ impl ClassificationStore {
         if stale.is_empty() && stale_pending.is_empty() {
             return Ok(());
         }
-        let mut next_records = self.records.clone();
-        for id in stale {
-            next_records.remove(&id);
+        let tx = self.db.transaction().map_err(db_err)?;
+        for id in &stale {
+            tx.execute("DELETE FROM classifications WHERE id = ?1", [id])
+                .map_err(db_err)?;
         }
-        let mut next_pending = self.pending_index_sync.clone();
-        for id in stale_pending {
-            next_pending.remove(&id);
+        for id in &stale_pending {
+            tx.execute("DELETE FROM pending_index_sync WHERE id = ?1", [id])
+                .map_err(db_err)?;
         }
-        self.persist_state(&next_records, &next_pending)?;
-        self.records = next_records;
-        self.pending_index_sync = next_pending;
+        tx.commit().map_err(db_err)?;
+        for id in &stale {
+            self.records.remove(id);
+        }
+        for id in &stale_pending {
+            self.pending_index_sync.remove(id);
+        }
         Ok(())
     }
 
@@ -770,18 +960,18 @@ impl ClassificationStore {
         principal: &str,
         action: &str,
     ) -> Result<(), String> {
-        let mut next_records = self.records.clone();
-        let mut next_pending = self.pending_index_sync.clone();
         let key = record.document_id.as_str().to_string();
+        let tx = self.db.transaction().map_err(db_err)?;
+        put_records(&tx, std::iter::once(&record))?;
+        forget_processed(&tx, &key)?;
+        tx.commit().map_err(db_err)?;
         for known in self.processed.values_mut() {
-            known.hashes.remove(&key);
+            known.files.remove(&key);
         }
-        next_records.insert(key.clone(), record.clone());
-        next_pending.insert(key);
-        self.persist_state(&next_records, &next_pending)?;
-        self.records = next_records;
-        self.pending_index_sync = next_pending;
-        self.append_audit(&[audit_entry(&record, principal, action)])
+        let audit = audit_entry(&record, principal, action);
+        self.pending_index_sync.insert(key.clone());
+        self.records.insert(key, record);
+        self.append_audit(&[audit])
     }
 
     fn stage_record(&mut self, record: DocumentClassification, action: &str) {
@@ -789,34 +979,23 @@ impl ClassificationStore {
             .push(audit_entry(&record, "system", action));
         let key = record.document_id.as_str().to_string();
         self.pending_index_sync.insert(key.clone());
+        self.unsaved.insert(key.clone());
         self.records.insert(key, record);
-        self.unsaved = true;
     }
 
     /// Makes staged records durable. After an error they stay staged for the next call.
     pub(crate) fn flush(&mut self) -> Result<(), String> {
-        if !self.unsaved {
+        if self.unsaved.is_empty() {
             return Ok(());
         }
-        self.persist_state(&self.records, &self.pending_index_sync)?;
+        let tx = self.db.transaction().map_err(db_err)?;
+        let unsaved = self.unsaved.iter().filter_map(|id| self.records.get(id));
+        put_records(&tx, unsaved)?;
+        tx.commit().map_err(db_err)?;
         self.append_audit(&self.unsaved_audit)?;
         self.unsaved_audit.clear();
-        self.unsaved = false;
+        self.unsaved.clear();
         Ok(())
-    }
-
-    fn persist_state(
-        &self,
-        records: &BTreeMap<String, DocumentClassification>,
-        pending_index_sync: &BTreeSet<String>,
-    ) -> Result<(), String> {
-        let disk = ClassificationDisk {
-            records: records.clone(),
-            pending_index_sync: pending_index_sync.clone(),
-        };
-        let bytes = serde_json::to_vec_pretty(&disk)
-            .map_err(|err| format!("failed to serialize classifications: {err}"))?;
-        atomic_write_bytes(&self.path, &bytes)
     }
 
     fn append_audit(&self, entries: &[ClassificationAuditEntry]) -> Result<(), String> {
@@ -897,7 +1076,7 @@ pub(crate) fn classification_from_doc(doc: &Document) -> DocumentClassification 
 
 #[cfg(test)]
 mod tests {
-    use dok3_domain::{AclScope, DocumentSection, RevisionId, SectionId, SourceId};
+    use dok3_domain::{AclScope, DocumentSection, RevisionId, SectionId};
 
     use super::*;
 
@@ -1047,5 +1226,88 @@ mod tests {
         assert!(!reset.manual_locked);
         assert_eq!(resynced.category, "guide");
         assert!(dir.path().join("classification_audit.jsonl").is_file());
+    }
+
+    #[test]
+    fn records_of_earlier_versions_are_taken_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = |id: &str| DocumentClassification {
+            document_id: DocumentId::new(id),
+            summary: "요약".into(),
+            category: "manual".into(),
+            tags: vec!["ko".into()],
+            keywords: vec![],
+            source: ClassificationSource::Manual,
+            manual_locked: true,
+            updated_at_ms: 1,
+            content_hash: "abc".into(),
+        };
+        let json = serde_json::json!({
+            "records": { "s:a": record("s:a"), "s:b": record("s:b") },
+            "pending_index_sync": ["s:b"],
+        });
+        fs::write(dir.path().join("classifications.json"), json.to_string()).unwrap();
+        // The second time they come from the database.
+        for _ in 0..2 {
+            let store = ClassificationStore::open(dir.path()).unwrap();
+            assert_eq!(store.get(&DocumentId::new("s:a")), Some(record("s:a")));
+            assert!(!store.is_pending_index_sync(&DocumentId::new("s:a")));
+            assert!(store.is_pending_index_sync(&DocumentId::new("s:b")));
+            assert!(!dir.path().join("classifications.json").exists());
+        }
+    }
+
+    #[test]
+    fn processed_files_survive_a_restart_and_follow_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = SourceId::new("s");
+        let file = |hash: &str| ProcessedFile {
+            content_hash: hash.into(),
+            stamp: Some(format!("stamp of {hash}")),
+        };
+        let files = |list: &[(&str, &str)]| {
+            list.iter()
+                .map(|(id, hash)| ((*id).to_string(), file(hash)))
+                .collect::<HashMap<_, _>>()
+        };
+        let first = files(&[("s:a", "1"), ("s:b", "1"), ("s:c", "1")]);
+        let second = files(&[("s:a", "1"), ("s:b", "2"), ("s:d", "1")]);
+
+        let mut store = ClassificationStore::open(dir.path()).unwrap();
+        let none = store.take_processed(&source, "x");
+        assert!(none.is_empty());
+        store
+            .set_processed(&source, "x".into(), &none, first.clone())
+            .unwrap();
+        let before = store.take_processed(&source, "x");
+        assert_eq!(before, first);
+        store
+            .set_processed(&source, "x".into(), &before, second.clone())
+            .unwrap();
+        drop(store);
+
+        let mut store = ClassificationStore::open(dir.path()).unwrap();
+        assert_eq!(store.take_processed(&source, "x"), second);
+        drop(store);
+
+        // A document classified by hand is worked through again, also after a restart.
+        let mut store = ClassificationStore::open(dir.path()).unwrap();
+        let mut doc = sample_doc("s:a", "a.md", "A", "본문", "ko");
+        let reset = UpdateClassificationRequest {
+            reset_to_rule: true,
+            ..UpdateClassificationRequest::default()
+        };
+        store
+            .update_manual(&mut doc, "docs", &Principal::local_admin(), &reset)
+            .unwrap();
+        drop(store);
+        let mut store = ClassificationStore::open(dir.path()).unwrap();
+        let left = store.take_processed(&source, "x");
+        assert!(!left.contains_key("s:a") && left.contains_key("s:b"));
+        drop(store);
+
+        // Nothing holds when the settings or the program differ.
+        let mut store = ClassificationStore::open(dir.path()).unwrap();
+        assert!(store.take_processed(&source, "y").is_empty());
     }
 }

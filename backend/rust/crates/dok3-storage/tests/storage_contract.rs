@@ -526,3 +526,58 @@ fn legacy_documents_json_and_journal_jsonl_migrate_to_meta_db() {
     assert!(root.0.join("journal.jsonl.migrated").exists());
     assert!(!root.0.join("journal.jsonl").exists());
 }
+
+#[test]
+fn meta_db_with_the_text_in_every_field_is_rewritten_once() {
+    let root = TempRoot::new("pack-upgrade");
+    fs::create_dir_all(&root.0).unwrap();
+    let text = "본문 본문 본문\n".repeat(500);
+    let mut old = doc("d1", AclScope::Public, "본문");
+    old.body = text.clone();
+    old.markdown = Some(text);
+    let conn = rusqlite::Connection::open(root.0.join("meta.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE documents (id TEXT PRIMARY KEY, source_id TEXT NOT NULL,
+             content_hash TEXT NOT NULL, payload_json TEXT NOT NULL);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO documents VALUES ('d1', 's', 'h', ?1)",
+        [serde_json::to_string(&old).unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+
+    for _ in 0..2 {
+        let store = FileDocumentStore::open(&root.0).unwrap();
+        assert_eq!(store.document(&old.id).unwrap(), Some(old.clone()));
+    }
+    let conn = rusqlite::Connection::open(root.0.join("meta.db")).unwrap();
+    let size: i64 = conn
+        .query_row(
+            "SELECT length(payload_json) + length(body) FROM documents",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(size < 2000, "{size}");
+}
+
+#[test]
+fn originals_are_checked_again_once_they_are_touched() {
+    let root = TempRoot::new("verify-touched");
+    let store = FileDocumentStore::open(&root.0).unwrap();
+    store
+        .put(doc("d1", AclScope::Public, "본문"), b"original")
+        .unwrap();
+    let docs = store.document_refs().unwrap();
+    store.verify_originals(&docs, false).unwrap();
+    // Long enough for the state of the file to count as settled.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    store.verify_originals(&docs, false).unwrap();
+
+    let hash = docs[0].revision_id.as_str().replace("sha256:", "");
+    fs::write(root.0.join("objects").join(hash), b"damaged!").unwrap();
+    assert!(store.verify_originals(&docs, false).is_err());
+    assert!(store.verify_originals(&docs, true).is_err());
+}

@@ -17,7 +17,8 @@ pub(crate) fn open_meta_db(root: &Path) -> Result<Connection, Dok3Error> {
              id TEXT PRIMARY KEY,
              source_id TEXT NOT NULL,
              content_hash TEXT NOT NULL,
-             payload_json TEXT NOT NULL
+             payload_json TEXT NOT NULL,
+             body BLOB
          );
          CREATE INDEX IF NOT EXISTS idx_documents_source_id ON documents(source_id);
          CREATE TABLE IF NOT EXISTS change_journal (

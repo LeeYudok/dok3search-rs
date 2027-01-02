@@ -28,11 +28,14 @@ use dok3_index_manager::{
 use dok3_parser::ParserRegistry;
 use dok3_search::SearchService;
 use dok3_storage::{
-    DocumentRef, FileChangeJournal, FileDocumentStore, PutOutcome, content_hashes, content_revision,
+    DocumentRef, FileChangeJournal, FileDocumentStore, PutOutcome, content_hashes,
+    content_revision, file_stamp,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::classification::{ClassificationStore, classification_from_doc};
+use crate::classification::{
+    ClassificationStore, ProcessedFile, classification_from_doc, processing_basis,
+};
 use crate::corpus_meta::CorpusMetadataIndex;
 use crate::local_index::{BuildReport, apply_detected_language};
 use crate::sources::{
@@ -1786,24 +1789,12 @@ fn scan_and_store_source(
         Ok(connector) => connector,
         Err(err) => return Ok(SourceScanOutcome::ScanFailed(err.to_string())),
     };
-    let report = match connector.scan() {
-        Ok(report) => report,
-        Err(err) => return Ok(SourceScanOutcome::ScanFailed(err.to_string())),
-    };
-
-    let mut skipped: Vec<String> = report
-        .skipped
-        .into_iter()
-        .map(|file| format!("{}: {}", file.relative_path, file.reason))
-        .collect();
-    let parser = ParserRegistry::with_defaults();
+    let source_id = connector.config().source_id.clone();
     let corpus_meta = CorpusMetadataIndex::load(Path::new(&entry.path));
-    let mut seen_ids = HashSet::with_capacity(report.files.len());
-    let mut indexed = 0usize;
-    let mut batch_items: Vec<(Document, Option<Vec<u8>>)> = Vec::new();
 
-    // Files this process has already worked through keep their stored document.
-    let mut known = classifications.take_processed(connector.config(), &corpus_meta);
+    // Files that were already worked through keep their stored document.
+    let basis = processing_basis(connector.config(), &corpus_meta);
+    let mut known = classifications.take_processed(&source_id, &basis);
     if full {
         known.clear();
     }
@@ -1817,21 +1808,62 @@ fn scan_and_store_source(
             .map(|doc| (doc.id.as_str().to_string(), doc))
             .collect()
     };
-    let mut processed = HashMap::with_capacity(report.files.len());
+    let up_to_date = |id: &str, content_hash: &str| {
+        stored.get(id).filter(|doc| {
+            doc.source_id == source_id
+                && doc.revision_id.as_str().strip_prefix("sha256:") == Some(content_hash)
+        })
+    };
+    let mut processed = HashMap::with_capacity(known.len());
     let mut unchanged = Vec::new();
+
+    // Files not touched since then are not even read.
+    let mut stamps: HashMap<String, Option<String>> = HashMap::new();
+    let scan = connector.scan_except(&mut |id, meta| {
+        let id = id.as_str();
+        let stamp = file_stamp(meta);
+        if stamp.is_some()
+            && let Some(file) = known.get(id).filter(|file| file.stamp == stamp)
+            && let Some(doc) = up_to_date(id, &file.content_hash)
+        {
+            unchanged.push(doc.clone());
+            processed.insert(id.to_string(), file.clone());
+            return true;
+        }
+        stamps.insert(id.to_string(), stamp);
+        false
+    });
+    let report = match scan {
+        Ok(report) => report,
+        Err(err) => return Ok(SourceScanOutcome::ScanFailed(err.to_string())),
+    };
+    let mut seen_ids: HashSet<String> = processed.keys().cloned().collect();
+    let mut indexed = processed.len();
+
+    let mut skipped: Vec<String> = report
+        .skipped
+        .into_iter()
+        .map(|file| format!("{}: {}", file.relative_path, file.reason))
+        .collect();
+    let parser = ParserRegistry::with_defaults();
+    let mut batch_items: Vec<(Document, Option<Vec<u8>>)> = Vec::new();
     let contents: Vec<&[u8]> = report.files.iter().map(|file| &file.bytes[..]).collect();
     let hashes = content_hashes(&contents);
 
     for (file, content_hash) in report.files.into_iter().zip(hashes) {
         let id = file.document_id.as_str();
-        if known.get(id) == Some(&content_hash)
-            && let Some(doc) = stored.get(id)
-            && doc.source_id == connector.config().source_id
-            && doc.revision_id.as_str().strip_prefix("sha256:") == Some(content_hash.as_str())
+        let state = ProcessedFile {
+            content_hash: content_hash.clone(),
+            stamp: stamps.remove(id).flatten(),
+        };
+        if known
+            .get(id)
+            .is_some_and(|file| file.content_hash == content_hash)
+            && let Some(doc) = up_to_date(id, &content_hash)
         {
             unchanged.push(doc.clone());
             seen_ids.insert(id.to_string());
-            processed.insert(id.to_string(), content_hash);
+            processed.insert(id.to_string(), state);
             indexed += 1;
             continue;
         }
@@ -1895,13 +1927,13 @@ fn scan_and_store_source(
             .as_deref()
             == Some(content_hash.as_str());
         let bytes_opt = (!unchanged_content).then_some(file.bytes);
-        processed.insert(doc_id.as_str().to_string(), content_hash);
+        processed.insert(doc_id.as_str().to_string(), state);
         batch_items.push((document, bytes_opt));
         indexed += 1;
     }
 
     store
-        .verify_originals(&unchanged)
+        .verify_originals(&unchanged, full)
         .map_err(|err| err.to_string())?;
     store_scanned_batch(
         batch_items,
@@ -1910,7 +1942,7 @@ fn scan_and_store_source(
         classifications,
         synced_this_pass,
     )?;
-    classifications.set_processed(connector.config().clone(), corpus_meta, processed);
+    classifications.set_processed(&source_id, basis, &known, processed)?;
 
     Ok(SourceScanOutcome::Scanned {
         indexed,
@@ -3565,7 +3597,7 @@ mod tests {
         assert!(
             data_root
                 .path()
-                .join("storage/classifications.json")
+                .join("storage/classifications.db")
                 .is_file()
         );
 
@@ -3754,7 +3786,7 @@ mod tests {
         let orig_bytes = runtime.store.read_original(&admin, &doc_id).unwrap();
         let orig_doc = runtime.store.get_stored_document(&admin, &doc_id).unwrap();
 
-        // Simulate crash after saving classifications.json + documents.json before journal/index.
+        // Simulate crash after saving the classification and the document before journal/index.
         let mut crashed_doc = runtime.store.get_stored_document(&admin, &doc_id).unwrap();
         let req_a = UpdateClassificationRequest {
             category: Some("policy".to_string()),
