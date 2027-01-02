@@ -38,6 +38,7 @@ use crate::schema::{
     IndexFields, SCHEMA_VERSION, StoredHitMeta, build_schema, is_identifier_char, read_stored_str,
     register_tokenizers, snippet_source, to_tantivy_document,
 };
+use crate::similar::similar_terms;
 use crate::tokenizer::WORD_STRIDE;
 
 /// Memory before the writer cuts a segment. Every segment costs several flushes and
@@ -53,6 +54,8 @@ const MANAGED_FILE: &str = ".managed.json";
 
 /// Ranks another inflection of a word below the word itself.
 const FORM_BOOST: f32 = 0.8;
+/// For words two edits away from a mistyped one.
+const FAR_BOOST: f32 = 0.5;
 /// For words such as "how" and "the" in a sentence.
 const PHRASING_BOOST: f32 = 0.5;
 /// How many words an open-ended phrase may end in.
@@ -616,7 +619,7 @@ impl TantivyIndex {
     }
 
     /// Matches documents with a good part of the words of a sentence. `None` for a query
-    /// with fewer than two words that mean something.
+    /// with fewer than two words that mean something, unless that word is mistyped.
     fn build_sentence_query(&self, raw_query: &str) -> Option<Box<dyn Query>> {
         if is_chosung_query(raw_query) {
             return None;
@@ -627,6 +630,7 @@ impl TantivyIndex {
         let mut seen = HashSet::new();
         let mut words: Vec<(Box<dyn Query>, f32)> = Vec::new();
         let mut optional: Vec<Box<dyn Query>> = Vec::new();
+        let mut mistyped = false;
         for (_, _, word) in word_spans(raw_query) {
             let lower = word.to_lowercase();
             if !seen.insert(lower.clone()) {
@@ -648,14 +652,16 @@ impl TantivyIndex {
                 }
             }
             if frequency == 0 && expand_synonyms(&lower).is_empty() {
-                alternatives.extend(self.build_similar_query(&lower));
+                let similar = self.build_similar_query(&searcher, &lower, weights);
+                mistyped = similar.is_some();
+                alternatives.extend(similar);
             }
             // Rare words weigh more.
             let frequency = (frequency as f32).min(documents);
             let weight = (1.0 + (documents - frequency + 0.5) / (frequency + 0.5)).ln();
             words.push((Box::new(BooleanQuery::union(alternatives)), weight));
         }
-        if words.len() < 2 {
+        if words.len() < 2 && !mistyped {
             return None;
         }
         Some(Box::new(AnyWordsQuery::new(words, optional)))
@@ -690,28 +696,25 @@ impl TantivyIndex {
             .unwrap_or(0)
     }
 
-    /// Words within one or two edits of a word that the index does not have.
-    fn build_similar_query(&self, word: &str) -> Option<Box<dyn Query>> {
-        let length = word.chars().count();
-        if length < 4 {
-            return None;
-        }
-        let distance = if length >= 7 { 2 } else { 1 };
-        let matches = [
-            (self.fields.symbols, 3.0),
-            (self.fields.title, 4.0),
-            (self.fields.body, 6.0),
-        ]
-        .into_iter()
-        .map(|(field, boost)| {
-            let term = Term::from_field_text(field, word);
-            Box::new(BoostQuery::new(
-                Box::new(FuzzyTermQuery::new(term, distance, true)),
-                boost,
-            )) as Box<dyn Query>
-        })
-        .collect();
-        Some(Box::new(BooleanQuery::union(matches)))
+    /// Matches the words that a word unknown to the index may have been meant to be.
+    fn build_similar_query(
+        &self,
+        searcher: &Searcher,
+        word: &str,
+        weights: FieldWeights,
+    ) -> Option<Box<dyn Query>> {
+        let fields = [self.fields.title, self.fields.symbols, self.fields.body];
+        // Without the words of a broken segment, the search itself reports the error.
+        let terms = similar_terms(searcher, &fields, word).unwrap_or_default();
+        let matches: Vec<_> = terms
+            .iter()
+            .map(|(term, distance)| {
+                let query = Self::build_weighted_query(term, weights);
+                let boost = if *distance > 1 { FAR_BOOST } else { 1.0 };
+                Box::new(BoostQuery::new(query, boost)) as Box<dyn Query>
+            })
+            .collect();
+        (!matches.is_empty()).then(|| Box::new(BooleanQuery::union(matches)) as Box<dyn Query>)
     }
 
     /// Matches one word: as it is, its synonyms, or all of its parts.
