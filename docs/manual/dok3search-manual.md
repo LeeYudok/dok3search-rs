@@ -212,9 +212,9 @@ dok3search는 외부 네트워크가 없는 환경을 전제로 한다.
 ```text
 <DOK3_DATA_DIR>/
   storage/
-    meta.db                   문서 메타데이터와 본문, 변경 일지(추가·수정·삭제 순번)
+    meta.db                   문서 메타데이터, 원본에 없는 본문, 변경 일지(추가·수정·삭제 순번)
     classifications.db        문서 분류와, 이미 처리한 파일의 상태
-    objects/                  원본 파일 사본
+    originals.db              원본 파일 사본(압축). 이전 버전의 objects/ 는 처음 시작할 때 여기로 옮긴다
   generations/
     generation_state.json     세대 상태와 활성 세대
     gen-000001-seq-000003/    색인 세대(이름은 세대 번호와 일지 순번)

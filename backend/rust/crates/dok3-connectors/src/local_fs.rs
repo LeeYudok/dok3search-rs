@@ -108,6 +108,23 @@ pub struct ScanReport {
     pub skipped: Vec<SkippedFile>,
 }
 
+/// A file found by [`LocalFileConnector::list`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedFile {
+    pub document_id: DocumentId,
+    pub relative_path: String,
+    path: PathBuf,
+}
+
+/// What became of a [`ListedFile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadFile {
+    Content(ScannedFile),
+    Skipped(SkippedFile),
+    /// Deleted since it was listed.
+    Gone,
+}
+
 /// Decides from the id and the state of a file whether it does not have to be read.
 pub type SkipFile<'a> = dyn FnMut(&DocumentId, &fs::Metadata) -> bool + 'a;
 
@@ -142,12 +159,19 @@ impl LocalFileConnector {
     /// Walks `root_dir` in sorted order, collecting eligible files and recording size skips.
     /// Hidden entries (`.`-prefixed) and symbolic links (including `root_dir` itself) are rejected or excluded.
     pub fn scan(&self) -> Result<ScanReport, Dok3Error> {
-        self.scan_except(&mut |_, _| false)
+        let mut report = ScanReport::default();
+        for file in self.list(&mut |_, _| false)? {
+            match self.read(&file)? {
+                ReadFile::Content(file) => report.files.push(file),
+                ReadFile::Skipped(file) => report.skipped.push(file),
+                ReadFile::Gone => {}
+            }
+        }
+        Ok(report)
     }
 
-    /// Like [`Self::scan`], but asks `skip` before it reads a file and leaves the file out
-    /// of the report if the answer is `true`.
-    pub fn scan_except(&self, skip: &mut SkipFile<'_>) -> Result<ScanReport, Dok3Error> {
+    /// Lists the files that [`Self::scan`] would read, without those that `skip` says `true` to.
+    pub fn list(&self, skip: &mut SkipFile<'_>) -> Result<Vec<ListedFile>, Dok3Error> {
         let root = &self.config.root_dir;
         let root_meta = match fs::symlink_metadata(root) {
             Ok(m) => m,
@@ -177,16 +201,16 @@ impl LocalFileConnector {
             )));
         }
 
-        let mut report = ScanReport::default();
-        self.walk_dir(root, skip, &mut report)?;
-        Ok(report)
+        let mut files = Vec::new();
+        self.walk_dir(root, skip, &mut files)?;
+        Ok(files)
     }
 
     fn walk_dir(
         &self,
         dir: &Path,
         skip: &mut SkipFile<'_>,
-        report: &mut ScanReport,
+        files: &mut Vec<ListedFile>,
     ) -> Result<(), Dok3Error> {
         let mut entries = fs::read_dir(dir)
             .map_err(|e| {
@@ -214,9 +238,9 @@ impl LocalFileConnector {
             }
             let path = entry.path();
             if file_type.is_dir() {
-                self.walk_dir(&path, skip, report)?;
+                self.walk_dir(&path, skip, files)?;
             } else if file_type.is_file() {
-                self.collect_file(&path, skip, report)?;
+                self.collect_file(&path, skip, files)?;
             }
         }
         Ok(())
@@ -226,7 +250,7 @@ impl LocalFileConnector {
         &self,
         path: &Path,
         skip: &mut SkipFile<'_>,
-        report: &mut ScanReport,
+        files: &mut Vec<ListedFile>,
     ) -> Result<(), Dok3Error> {
         let Some(ext) = path
             .extension()
@@ -256,9 +280,28 @@ impl LocalFileConnector {
         if skip(&document_id, &lmeta) {
             return Ok(());
         }
-        let file = File::open(path).map_err(|e| {
-            Dok3Error::Storage(format!("failed to open file '{}': {e}", path.display()))
-        })?;
+        files.push(ListedFile {
+            document_id,
+            relative_path,
+            path: path.to_path_buf(),
+        });
+        Ok(())
+    }
+
+    /// Reads a listed file.
+    pub fn read(&self, listed: &ListedFile) -> Result<ReadFile, Dok3Error> {
+        let path = &listed.path;
+        let relative_path = listed.relative_path.clone();
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ReadFile::Gone),
+            Err(e) => {
+                return Err(Dok3Error::Storage(format!(
+                    "failed to open file '{}': {e}",
+                    path.display()
+                )));
+            }
+        };
         let cap = self.config.max_file_bytes.saturating_add(1);
         let mut bytes = Vec::new();
         file.take(cap).read_to_end(&mut bytes).map_err(|e| {
@@ -267,12 +310,12 @@ impl LocalFileConnector {
 
         let actual_len = bytes.len() as u64;
         if actual_len > self.config.max_file_bytes {
-            report.skipped.push(SkippedFile {
+            return Ok(ReadFile::Skipped(SkippedFile {
                 relative_path,
-                size_bytes: lmeta.len().max(actual_len),
+                size_bytes: fs::metadata(path)
+                    .map_or(actual_len, |meta| meta.len().max(actual_len)),
                 reason: format!("exceeds max_file_bytes ({})", self.config.max_file_bytes),
-            });
-            return Ok(());
+            }));
         }
 
         let filename = path
@@ -281,16 +324,16 @@ impl LocalFileConnector {
             .unwrap_or(relative_path.as_str())
             .to_string();
 
-        report.files.push(ScannedFile {
-            document_id,
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+        Ok(ReadFile::Content(ScannedFile {
+            document_id: listed.document_id.clone(),
             relative_path,
-            absolute_path: path.to_path_buf(),
+            absolute_path: path.clone(),
             filename,
-            media_type: media_type_for_ext(&ext).to_string(),
+            media_type: media_type_for_ext(&ext.to_ascii_lowercase()).to_string(),
             bytes,
             size_bytes: actual_len,
-        });
-        Ok(())
+        }))
     }
 }
 

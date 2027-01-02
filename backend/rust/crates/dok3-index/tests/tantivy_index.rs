@@ -1282,3 +1282,53 @@ fn sentence_finds_documents_with_a_good_part_of_its_words() {
     assert_eq!(found("세션을 확인한다 알려줘", true), ["session"]);
     assert!(found("how do I limit the concurrent jobs", false).is_empty());
 }
+
+#[test]
+fn mistyped_words_find_the_likeliest_document_first() {
+    let index = TantivyIndex::create_in_ram(GenerationId::new("gen-typo")).unwrap();
+    for (id, title, body) in [
+        (
+            "rebase",
+            "Rebase",
+            "git rebase moves commits. A rebase rewrites history.",
+        ),
+        (
+            "mention",
+            "Other",
+            "After a merge there is no need for a rebase here, as it says.",
+        ),
+        ("release", "Release", "How to release a version."),
+        ("decorator", "데코레이터", "데코레이터는 함수를 감싼다."),
+        ("formatter", "포매터", "포매터를 설정한다."),
+        ("matter", "포스터", "포스터를 붙인다."),
+    ] {
+        index
+            .upsert_document(&sample_doc(
+                id,
+                title,
+                "",
+                body,
+                "guide",
+                "ko",
+                "src",
+                "tag",
+                AclScope::Public,
+            ))
+            .unwrap();
+    }
+    index.commit_and_reload(None).unwrap();
+    let found = |query: &str| {
+        search(&index, &Principal::anonymous_public(), query)
+            .hits
+            .iter()
+            .map(|hit| hit.document_id.as_str().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(found("rebsae"), ["rebase", "mention"]);
+    assert_eq!(found("데코레이토"), ["decorator"]);
+    // One letter away; "포스터" differs in a whole syllable.
+    assert_eq!(found("포메터"), ["formatter"]);
+    // A word that the index has is not corrected.
+    assert_eq!(found("release"), ["release"]);
+}

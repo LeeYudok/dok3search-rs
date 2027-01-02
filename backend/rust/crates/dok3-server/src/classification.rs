@@ -766,12 +766,23 @@ impl ClassificationStore {
     }
 
     /// Like [`Self::apply_during_sync`], but the caller must [`Self::flush`] before it
-    /// stores the documents. A pass saves all its records at once.
+    /// stores the documents. A pass saves many records at once.
     pub(crate) fn apply_during_sync_with_defaults(
         &mut self,
         doc: &mut Document,
         default_category: &str,
         default_tag: &str,
+        content_hash: &str,
+    ) -> Result<(), String> {
+        let rule = RuleClassifier::classify_with_defaults(doc, default_category, default_tag);
+        self.apply_during_sync_with_rule(doc, rule, content_hash)
+    }
+
+    /// Like [`Self::apply_during_sync_with_defaults`] with the result of the rules for `doc`.
+    pub(crate) fn apply_during_sync_with_rule(
+        &mut self,
+        doc: &mut Document,
+        rule: RuleOutput,
         content_hash: &str,
     ) -> Result<(), String> {
         if let Some(existing) = self.records.get(doc.id.as_str()).cloned()
@@ -814,7 +825,6 @@ impl ClassificationStore {
             }
         }
 
-        let rule = RuleClassifier::classify_with_defaults(doc, default_category, default_tag);
         let unchanged = self.records.get(doc.id.as_str()).is_some_and(|existing| {
             !existing.manual_locked
                 && existing.source == ClassificationSource::Rule

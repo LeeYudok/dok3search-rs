@@ -25,21 +25,28 @@ use tantivy::query::{
     PhraseQuery, Query, TermQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption, Schema};
+use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::{
-    Directory, Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, Term,
+    Directory, Index, IndexReader, IndexSettings, IndexWriter, ReloadPolicy, Searcher,
+    TantivyDocument, Term,
 };
 
 use crate::any_words::AnyWordsQuery;
 use crate::matches::{MatchCollector, Matches};
+use crate::queue::{QueuedDocument, Waiting, text_bytes};
 use crate::schema::{
     IndexFields, SCHEMA_VERSION, StoredHitMeta, build_schema, is_identifier_char, read_stored_str,
-    register_tokenizers, to_tantivy_document,
+    register_tokenizers, snippet_source, to_tantivy_document,
 };
+use crate::similar::similar_terms;
 use crate::tokenizer::WORD_STRIDE;
 
 /// Memory before the writer cuts a segment. Every segment costs several flushes and
 /// later merges, so a small value makes a full build slow.
 const WRITER_HEAP_BYTES: usize = 128_000_000;
+/// For all threads of a full build together.
+const BUILD_HEAP_BYTES: usize = 256_000_000;
+const MIN_WRITER_HEAP_BYTES: usize = 15_000_000;
 
 /// Tantivy's own files next to the segments.
 const META_FILE: &str = "meta.json";
@@ -47,6 +54,8 @@ const MANAGED_FILE: &str = ".managed.json";
 
 /// Ranks another inflection of a word below the word itself.
 const FORM_BOOST: f32 = 0.8;
+/// For words two edits away from a mistyped one.
+const FAR_BOOST: f32 = 0.5;
 /// For words such as "how" and "the" in a sentence.
 const PHRASING_BOOST: f32 = 0.5;
 /// How many words an open-ended phrase may end in.
@@ -85,7 +94,8 @@ pub struct TantivyIndex {
     /// `None` for an index in memory.
     dir: Option<PathBuf>,
     fields: IndexFields,
-    writer: Mutex<IndexWriter<TantivyDocument>>,
+    writer: Mutex<IndexWriter<QueuedDocument>>,
+    waiting: Waiting,
     reader: IndexReader,
     snapshot: RwLock<SearchSnapshotMeta>,
     embeddings: RwLock<HashMap<String, [f32; EMBEDDING_DIM]>>,
@@ -115,7 +125,18 @@ impl TantivyIndex {
         let (schema, fields) = build_schema();
         let directory = MmapDirectory::open(dir)
             .map_err(|e| Dok3Error::Index(format!("failed to open index dir: {e}")))?;
-        let index = Index::open_or_create(directory, schema.clone()).map_err(|e| {
+        let settings = IndexSettings {
+            docstore_compression: Compressor::Zstd(ZstdCompressor::default()),
+            ..IndexSettings::default()
+        };
+        let exists = Index::exists(&directory)
+            .map_err(|e| Dok3Error::Index(format!("failed to open index dir: {e}")))?;
+        let opened = if exists {
+            Index::open(directory)
+        } else {
+            Index::create(directory, schema, settings)
+        };
+        let index = opened.map_err(|e| {
             Dok3Error::Index(format!(
                 "failed to open/create Tantivy index (expected schema v{SCHEMA_VERSION}): {e}"
             ))
@@ -124,6 +145,26 @@ impl TantivyIndex {
         let mut opened = Self::finish_init(index, reconciled, generation_id, None)?;
         opened.dir = Some(dir.to_path_buf());
         Ok(opened)
+    }
+
+    /// Uses `threads` threads for the documents that follow. Every thread leaves a segment
+    /// of its own, so this is for many documents at once.
+    pub fn use_writer_threads(&self, threads: usize) -> Result<(), Dok3Error> {
+        let mut writer = self
+            .writer
+            .lock()
+            .map_err(|_| Dok3Error::Internal("index writer mutex poisoned".to_string()))?;
+        let index = writer.index().clone();
+        let fail = |e| Dok3Error::Index(format!("failed to open index writer: {e}"));
+        // There can be only one writer at a time. This one goes to memory meanwhile.
+        let spare = Index::create_in_ram(index.schema())
+            .writer_with_num_threads(1, MIN_WRITER_HEAP_BYTES)
+            .map_err(fail)?;
+        drop(std::mem::replace(&mut *writer, spare));
+        *writer = index
+            .writer_with_num_threads(threads, BUILD_HEAP_BYTES)
+            .map_err(fail)?;
+        Ok(())
     }
 
     /// Starts a new generation in the empty directory `dir` from what this index has
@@ -232,6 +273,7 @@ impl TantivyIndex {
             dir: None,
             fields,
             writer: Mutex::new(writer),
+            waiting: Waiting::default(),
             reader,
             snapshot: RwLock::new(snapshot),
             embeddings: RwLock::new(embeddings),
@@ -255,6 +297,13 @@ impl TantivyIndex {
             doc.keywords.join(" ")
         );
         let vec = embed_text(&emb_input);
+        let text = [
+            self.fields.body,
+            self.fields.body_ngram,
+            self.fields.hit_payload,
+        ];
+        let bytes = text_bytes(&tv_doc, &text);
+        let tv_doc = self.waiting.admit(tv_doc, bytes);
         {
             let writer = self
                 .writer
@@ -323,7 +372,7 @@ impl TantivyIndex {
 
     fn publish_reload_locked(
         &self,
-        _writer: &std::sync::MutexGuard<'_, IndexWriter<TantivyDocument>>,
+        _writer: &std::sync::MutexGuard<'_, IndexWriter<QueuedDocument>>,
         applied_sequence: Option<Sequence>,
     ) -> Result<SearchSnapshotMeta, Dok3Error> {
         let mut snap = self
@@ -570,7 +619,7 @@ impl TantivyIndex {
     }
 
     /// Matches documents with a good part of the words of a sentence. `None` for a query
-    /// with fewer than two words that mean something.
+    /// with fewer than two words that mean something, unless that word is mistyped.
     fn build_sentence_query(&self, raw_query: &str) -> Option<Box<dyn Query>> {
         if is_chosung_query(raw_query) {
             return None;
@@ -581,6 +630,7 @@ impl TantivyIndex {
         let mut seen = HashSet::new();
         let mut words: Vec<(Box<dyn Query>, f32)> = Vec::new();
         let mut optional: Vec<Box<dyn Query>> = Vec::new();
+        let mut mistyped = false;
         for (_, _, word) in word_spans(raw_query) {
             let lower = word.to_lowercase();
             if !seen.insert(lower.clone()) {
@@ -602,14 +652,16 @@ impl TantivyIndex {
                 }
             }
             if frequency == 0 && expand_synonyms(&lower).is_empty() {
-                alternatives.extend(self.build_similar_query(&lower));
+                let similar = self.build_similar_query(&searcher, &lower, weights);
+                mistyped = similar.is_some();
+                alternatives.extend(similar);
             }
             // Rare words weigh more.
             let frequency = (frequency as f32).min(documents);
             let weight = (1.0 + (documents - frequency + 0.5) / (frequency + 0.5)).ln();
             words.push((Box::new(BooleanQuery::union(alternatives)), weight));
         }
-        if words.len() < 2 {
+        if words.len() < 2 && !mistyped {
             return None;
         }
         Some(Box::new(AnyWordsQuery::new(words, optional)))
@@ -644,28 +696,25 @@ impl TantivyIndex {
             .unwrap_or(0)
     }
 
-    /// Words within one or two edits of a word that the index does not have.
-    fn build_similar_query(&self, word: &str) -> Option<Box<dyn Query>> {
-        let length = word.chars().count();
-        if length < 4 {
-            return None;
-        }
-        let distance = if length >= 7 { 2 } else { 1 };
-        let matches = [
-            (self.fields.symbols, 3.0),
-            (self.fields.title, 4.0),
-            (self.fields.body, 6.0),
-        ]
-        .into_iter()
-        .map(|(field, boost)| {
-            let term = Term::from_field_text(field, word);
-            Box::new(BoostQuery::new(
-                Box::new(FuzzyTermQuery::new(term, distance, true)),
-                boost,
-            )) as Box<dyn Query>
-        })
-        .collect();
-        Some(Box::new(BooleanQuery::union(matches)))
+    /// Matches the words that a word unknown to the index may have been meant to be.
+    fn build_similar_query(
+        &self,
+        searcher: &Searcher,
+        word: &str,
+        weights: FieldWeights,
+    ) -> Option<Box<dyn Query>> {
+        let fields = [self.fields.title, self.fields.symbols, self.fields.body];
+        // Without the words of a broken segment, the search itself reports the error.
+        let terms = similar_terms(searcher, &fields, word).unwrap_or_default();
+        let matches: Vec<_> = terms
+            .iter()
+            .map(|(term, distance)| {
+                let query = Self::build_weighted_query(term, weights);
+                let boost = if *distance > 1 { FAR_BOOST } else { 1.0 };
+                Box::new(BoostQuery::new(query, boost)) as Box<dyn Query>
+            })
+            .collect();
+        (!matches.is_empty()).then(|| Box::new(BooleanQuery::union(matches)) as Box<dyn Query>)
     }
 
     /// Matches one word: as it is, its synonyms, or all of its parts.
@@ -933,8 +982,9 @@ impl TantivyIndex {
                 .map_err(|e| Dok3Error::Index(format!("failed to load stored doc: {e}")))?;
 
             let payload_raw = read_stored_str(&doc, self.fields.hit_payload);
-            let meta: StoredHitMeta = serde_json::from_str(payload_raw)
+            let mut meta: StoredHitMeta = serde_json::from_str(payload_raw)
                 .map_err(|e| Dok3Error::Index(format!("invalid stored hit payload: {e}")))?;
+            meta.restore_sections(read_stored_str(&doc, self.fields.body));
             let acl_scope = AclScope::from_str(read_stored_str(&doc, self.fields.acl_scope))?;
 
             let matched_id = if meta.sections.is_empty() {
@@ -981,7 +1031,7 @@ impl TantivyIndex {
                 extract_fast_snippet(
                     matched_section_body,
                     body_str,
-                    &meta.snippet_source,
+                    &snippet_source(read_stored_str(&doc, self.fields.summary), body_str),
                     snippet_terms,
                     280,
                     preserve_lines,

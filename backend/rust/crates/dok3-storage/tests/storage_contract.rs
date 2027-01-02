@@ -32,6 +32,18 @@ impl Drop for TempRoot {
     }
 }
 
+/// Changes a stored original behind the back of the store.
+fn tamper(root: &TempRoot, hash: &str, content: &[u8]) {
+    let db = rusqlite::Connection::open(root.0.join("originals.db")).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE originals SET content = ?1 WHERE hash = ?2",
+            rusqlite::params![content, hash],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
 fn doc(id: &str, scope: AclScope, body: &str) -> Document {
     Document {
         id: DocumentId::new(id),
@@ -167,7 +179,7 @@ fn section_paging_delete_and_integrity_check() {
         .as_str()
         .trim_start_matches("sha256:")
         .to_string();
-    fs::write(root.0.join("objects").join(hash), b"tampered").unwrap();
+    tamper(&root, &hash, b"tampered");
     assert!(matches!(
         store.read_original(&public(), &id).unwrap_err(),
         Dok3Error::Storage(_)
@@ -328,7 +340,7 @@ fn put_heals_corrupted_object_file_on_same_hash() {
         .as_str()
         .trim_start_matches("sha256:")
         .to_string();
-    fs::write(root.0.join("objects").join(&hash), b"corrupted bytes").unwrap();
+    tamper(&root, &hash, b"corrupted bytes");
     assert!(matches!(
         store.read_original(&public(), &DocumentId::new("h1")),
         Err(Dok3Error::Storage(_))
@@ -432,7 +444,6 @@ fn update_metadata_preserves_original_and_rejects_corrupted_object_without_overw
         .as_str()
         .trim_start_matches("sha256:")
         .to_string();
-    let obj_path = root.0.join("objects").join(&hash);
 
     // Metadata-only update succeeds and leaves original bytes + original fields intact.
     let mut updated_doc = doc("m1", AclScope::Public, "caller altered body");
@@ -463,7 +474,7 @@ fn update_metadata_preserves_original_and_rejects_corrupted_object_without_overw
     );
 
     // Corrupting the stored object fails both update_metadata and put_immutable without overwriting.
-    fs::write(&obj_path, b"tampered").unwrap();
+    tamper(&root, &hash, b"tampered");
     updated_doc.summary = "second update".to_string();
     assert!(matches!(
         store.update_metadata(updated_doc),
@@ -473,7 +484,11 @@ fn update_metadata_preserves_original_and_rejects_corrupted_object_without_overw
         store.put_immutable(doc("m2", AclScope::Public, "original body"), content),
         Err(dok3_core::Dok3Error::Storage(_))
     ));
-    assert_eq!(fs::read(&obj_path).unwrap(), b"tampered");
+    let db = rusqlite::Connection::open(root.0.join("originals.db")).unwrap();
+    let after: Vec<u8> = db
+        .query_row("SELECT content FROM originals", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(after, b"tampered");
 }
 
 #[test]
@@ -572,12 +587,88 @@ fn originals_are_checked_again_once_they_are_touched() {
         .unwrap();
     let docs = store.document_refs().unwrap();
     store.verify_originals(&docs, false).unwrap();
-    // Long enough for the state of the file to count as settled.
-    std::thread::sleep(std::time::Duration::from_millis(2100));
     store.verify_originals(&docs, false).unwrap();
 
-    let hash = docs[0].revision_id.as_str().replace("sha256:", "");
-    fs::write(root.0.join("objects").join(hash), b"damaged!").unwrap();
+    tamper(
+        &root,
+        &docs[0].revision_id.as_str().replace("sha256:", ""),
+        b"damaged!",
+    );
     assert!(store.verify_originals(&docs, false).is_err());
     assert!(store.verify_originals(&docs, true).is_err());
+}
+
+#[test]
+fn originals_in_files_move_into_the_database() {
+    let root = TempRoot::new("import-objects");
+    let objects = root.0.join("objects");
+    fs::create_dir_all(&objects).unwrap();
+    let content = "본문 본문 본문\n".repeat(300);
+    let hash = content_revision(content.as_bytes())
+        .as_str()
+        .replace("sha256:", "");
+    fs::write(objects.join(&hash), &content).unwrap();
+    fs::write(objects.join("0badc0de"), b"damaged").unwrap();
+    let mut old = doc("d1", AclScope::Public, &content);
+    old.content_hash = hash.clone();
+    let conn = rusqlite::Connection::open(root.0.join("meta.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE documents (id TEXT PRIMARY KEY, source_id TEXT NOT NULL,
+             content_hash TEXT NOT NULL, payload_json TEXT NOT NULL);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO documents VALUES ('d1', 's', ?1, ?2)",
+        [&hash, &serde_json::to_string(&old).unwrap()],
+    )
+    .unwrap();
+
+    for _ in 0..2 {
+        let store = FileDocumentStore::open(&root.0).unwrap();
+        assert_eq!(store.document(&old.id).unwrap(), Some(old.clone()));
+        assert_eq!(
+            store.read_original(&public(), &old.id).unwrap(),
+            content.as_bytes()
+        );
+        assert!(!objects.join(&hash).exists());
+        assert!(objects.join("0badc0de").exists());
+    }
+    // The text is only in the original.
+    let without_body: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM documents WHERE body IS NULL AND length(payload_json) < 2000",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(without_body, 1);
+}
+
+#[test]
+fn every_document_is_visited_once_and_errors_come_through() {
+    let root = TempRoot::new("visit");
+    let store = FileDocumentStore::open(&root.0).unwrap();
+    let items = (0..500)
+        .map(|i| {
+            let body = format!("본문 {i}");
+            let bytes = body.clone().into_bytes();
+            (doc(&format!("d{i}"), AclScope::Public, &body), Some(bytes))
+        })
+        .collect();
+    store.sync_scanned_batch(items).unwrap();
+    let seen = std::sync::Mutex::new(Vec::new());
+    store
+        .for_each_document(|doc| {
+            seen.lock().unwrap().push(doc.body.clone());
+            Ok::<_, Dok3Error>(())
+        })
+        .unwrap();
+    let mut seen = seen.into_inner().unwrap();
+    seen.sort();
+    let mut expected: Vec<String> = (0..500).map(|i| format!("본문 {i}")).collect();
+    expected.sort();
+    assert_eq!(seen, expected);
+
+    let failed = store.for_each_document(|_| Err(Dok3Error::Internal("stop".into())));
+    assert!(matches!(failed, Err(Dok3Error::Internal(text)) if text == "stop"));
 }

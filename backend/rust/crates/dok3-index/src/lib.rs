@@ -3,7 +3,9 @@
 mod any_words;
 mod index;
 mod matches;
+mod queue;
 mod schema;
+mod similar;
 mod tokenizer;
 
 pub use index::TantivyIndex;
