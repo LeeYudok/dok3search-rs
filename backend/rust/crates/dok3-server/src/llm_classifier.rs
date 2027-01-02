@@ -264,6 +264,7 @@ fn parse_and_validate_llm_json(body: &[u8]) -> Result<RuleOutput, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader};
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
@@ -320,8 +321,20 @@ mod tests {
         let handle = thread::spawn(move || {
             for idx in 0..2 {
                 let (mut sock, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 4096];
-                let _ = sock.read(&mut buf);
+                // Closing a connection with unread input resets it, so read the whole request.
+                let mut request = BufReader::new(sock.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    request.read_line(&mut line).unwrap();
+                    if let Some(value) = line.strip_prefix("Content-Length: ") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                request.read_exact(&mut vec![0u8; length]).unwrap();
                 let content = if idx == 0 {
                     r#"{"category":"policy","summary":"AI 요약","tags":["보안"],"keywords":["정책"]}"#
                 } else {
