@@ -54,7 +54,12 @@ pub(crate) struct StoredSectionMeta {
     pub heading: String,
     #[serde(default)]
     pub line_start: usize,
+    /// Empty in a stored document if `range` is set.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub body: String,
+    /// Where the text is in the stored body, in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,7 +74,6 @@ pub(crate) struct StoredHitMeta {
     pub matched_section_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<StoredSectionMeta>,
-    pub snippet_source: String,
 }
 
 /// Builds the Tantivy schema and returns typed field handles.
@@ -132,8 +136,7 @@ pub(crate) fn to_tantivy_document(
     doc: &Document,
 ) -> Result<TantivyDocument, Dok3Error> {
     let body_text = effective_body(doc);
-    let snippet_source = build_snippet_source(doc, body_text);
-    let sections = bounded_section_meta(&doc.sections);
+    let mut sections = bounded_section_meta(&doc.sections);
     let candidates: Vec<SectionCandidate<'_>> = sections
         .iter()
         .map(|s| SectionCandidate {
@@ -144,6 +147,7 @@ pub(crate) fn to_tantivy_document(
         .collect();
     let default_section =
         dok3_analyzer::select_matched_section_id("", &candidates).map(str::to_string);
+    refer_to_body(&mut sections, body_text);
     let meta = StoredHitMeta {
         source: doc.source.clone(),
         tag: doc.tag.clone(),
@@ -153,7 +157,6 @@ pub(crate) fn to_tantivy_document(
         topic: doc.topic.clone(),
         matched_section_id: default_section,
         sections,
-        snippet_source,
     };
     let payload_json = serde_json::to_string(&meta)
         .map_err(|e| Dok3Error::Index(format!("failed to encode stored hit metadata: {e}")))?;
@@ -264,6 +267,7 @@ fn bounded_section_meta(sections: &[dok3_domain::DocumentSection]) -> Vec<Stored
                 heading: s.heading.clone(),
                 line_start: s.line_start,
                 body,
+                range: None,
             }
         })
         .collect()
@@ -283,15 +287,42 @@ fn effective_body(doc: &Document) -> &str {
     }
 }
 
-fn build_snippet_source(doc: &Document, body_text: &str) -> String {
-    let summary = doc.summary.trim();
-    let body = body_text.trim();
-    match (summary.is_empty(), body.is_empty()) {
-        (true, true) => String::new(),
-        (true, false) => body.to_string(),
-        (false, true) => summary.to_string(),
-        (false, false) => format!("{summary} {body}"),
+/// After this many sections that are not in the body, the rest are stored as they are.
+const MAX_MISSES: usize = 8;
+
+/// Replaces the text of the sections by its place in the body, which is stored anyway.
+fn refer_to_body(sections: &mut [StoredSectionMeta], body: &str) {
+    let (mut from, mut misses) = (0, 0);
+    for section in sections.iter_mut().filter(|s| !s.body.is_empty()) {
+        if misses == MAX_MISSES {
+            break;
+        }
+        if let Some(at) = body[from..].find(&section.body) {
+            from += at;
+            section.range = Some((from, from + section.body.len()));
+            section.body = String::new();
+        } else {
+            misses += 1;
+        }
     }
+}
+
+impl StoredHitMeta {
+    /// Undoes [`refer_to_body`].
+    pub(crate) fn restore_sections(&mut self, body: &str) {
+        for section in &mut self.sections {
+            if let Some((start, end)) = section.range.take() {
+                section.body = body.get(start..end).unwrap_or_default().to_string();
+            }
+        }
+    }
+}
+
+/// The text that a snippet is taken from when no section fits.
+pub(crate) fn snippet_source(summary: &str, body: &str) -> String {
+    format!("{} {}", summary.trim(), body.trim())
+        .trim()
+        .to_string()
 }
 
 #[cfg(test)]

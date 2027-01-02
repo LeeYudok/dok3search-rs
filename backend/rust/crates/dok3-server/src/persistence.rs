@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use dok3_connectors::{LocalFileConnector, RelationalSourceAdapter, build_document};
+use dok3_connectors::{
+    ListedFile, LocalFileConnector, ReadFile, RelationalSourceAdapter, build_document,
+};
 use dok3_core::Dok3Error;
 use dok3_domain::{
     AclScope, ChangeEvent, ChangeJournalPort, ChangeKind, ClassificationPort, CreateSourceRequest,
@@ -28,15 +30,16 @@ use dok3_index_manager::{
 use dok3_parser::ParserRegistry;
 use dok3_search::SearchService;
 use dok3_storage::{
-    DocumentRef, FileChangeJournal, FileDocumentStore, PutOutcome, content_hashes,
-    content_revision, file_stamp,
+    DocumentRef, FileChangeJournal, FileDocumentStore, PutOutcome, content_revision, file_stamp,
+    in_parallel, workers,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::classification::{
-    ClassificationStore, ProcessedFile, classification_from_doc, processing_basis,
+    ClassificationStore, ProcessedFile, RuleClassifier, RuleOutput, classification_from_doc,
+    processing_basis,
 };
-use crate::corpus_meta::CorpusMetadataIndex;
+use crate::corpus_meta::{CorpusChapterMeta, CorpusMetadataIndex};
 use crate::local_index::{BuildReport, apply_detected_language};
 use crate::sources::{
     SourceCursorStore, SourceRegistry, relational_source_config_for, source_config_for,
@@ -51,6 +54,9 @@ fn current_analyzer_version() -> u64 {
 const DEFAULT_AVAILABLE_DISK_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 const MAX_JOB_HISTORY: usize = 100;
 static JOB_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// From here on, a full build is worth several threads, each with its own segment.
+const MANY_DOCUMENTS: usize = 2000;
 
 struct LocalGenerationBackend {
     generations_dir: PathBuf,
@@ -206,6 +212,12 @@ impl GenerationBackend for LocalGenerationBackend {
             Some(index) => index,
             None => {
                 let index = self.ensure_index(generation)?;
+                if self.store.document_count() >= MANY_DOCUMENTS {
+                    // One thread is left to read the documents.
+                    index
+                        .use_writer_threads((workers() - 1).max(1))
+                        .map_err(|err| ManagerError::Backend(err.to_string()))?;
+                }
                 self.store
                     .for_each_document(|doc| index.upsert_document(doc))
                     .map_err(|err| ManagerError::Backend(err.to_string()))?;
@@ -238,23 +250,19 @@ impl GenerationBackend for LocalGenerationBackend {
             .journal
             .read_after(Sequence::new(after_seq), usize::MAX)
             .map_err(|err| ManagerError::Backend(err.to_string()))?;
-        let docs_by_id: BTreeMap<String, Document> = self
-            .store
-            .list_documents()
-            .map_err(|err| ManagerError::Backend(err.to_string()))?
-            .into_iter()
-            .map(|doc| (doc.id.as_str().to_string(), doc))
-            .collect();
-
         for event in events {
             if event.sequence.get() > target_seq {
                 break;
             }
             match event.kind {
                 ChangeKind::Upsert => {
-                    if let Some(doc) = docs_by_id.get(event.document_id.as_str()) {
+                    let doc = self
+                        .store
+                        .document(&event.document_id)
+                        .map_err(|err| ManagerError::Backend(err.to_string()))?;
+                    if let Some(doc) = doc {
                         index
-                            .upsert_document(doc)
+                            .upsert_document(&doc)
                             .map_err(|err| ManagerError::Backend(err.to_string()))?;
                     } else {
                         index
@@ -1819,7 +1827,7 @@ fn scan_and_store_source(
 
     // Files not touched since then are not even read.
     let mut stamps: HashMap<String, Option<String>> = HashMap::new();
-    let scan = connector.scan_except(&mut |id, meta| {
+    let listed = connector.list(&mut |id, meta| {
         let id = id.as_str();
         let stamp = file_stamp(meta);
         if stamp.is_some()
@@ -1833,115 +1841,124 @@ fn scan_and_store_source(
         stamps.insert(id.to_string(), stamp);
         false
     });
-    let report = match scan {
-        Ok(report) => report,
+    let listed = match listed {
+        Ok(listed) => listed,
         Err(err) => return Ok(SourceScanOutcome::ScanFailed(err.to_string())),
     };
-    let mut seen_ids: HashSet<String> = processed.keys().cloned().collect();
-    let mut indexed = processed.len();
-
-    let mut skipped: Vec<String> = report
-        .skipped
-        .into_iter()
-        .map(|file| format!("{}: {}", file.relative_path, file.reason))
-        .collect();
+    let mut skipped: Vec<String> = Vec::new();
     let parser = ParserRegistry::with_defaults();
-    let mut batch_items: Vec<(Document, Option<Vec<u8>>)> = Vec::new();
-    let contents: Vec<&[u8]> = report.files.iter().map(|file| &file.bytes[..]).collect();
-    let hashes = content_hashes(&contents);
 
-    for (file, content_hash) in report.files.into_iter().zip(hashes) {
-        let id = file.document_id.as_str();
-        let state = ProcessedFile {
-            content_hash: content_hash.clone(),
-            stamp: stamps.remove(id).flatten(),
+    // Reads and parses one file. Nothing here depends on the other files.
+    let work = |file: &ListedFile| -> Result<Worked, Dok3Error> {
+        let file = match connector.read(file)? {
+            ReadFile::Content(file) => file,
+            ReadFile::Skipped(file) => {
+                return Ok(Worked::Skipped(format!(
+                    "{}: {}",
+                    file.relative_path, file.reason
+                )));
+            }
+            ReadFile::Gone => return Ok(Worked::Gone),
         };
+        let revision = content_revision(&file.bytes);
+        let content_hash = revision.as_str().replace("sha256:", "");
+        let id = file.document_id.as_str();
         if known
             .get(id)
             .is_some_and(|file| file.content_hash == content_hash)
             && let Some(doc) = up_to_date(id, &content_hash)
         {
-            unchanged.push(doc.clone());
-            seen_ids.insert(id.to_string());
-            processed.insert(id.to_string(), state);
-            indexed += 1;
-            continue;
+            return Ok(Worked::Unchanged(doc.clone(), content_hash));
         }
         let parsed = match parser.parse_auto(&file.media_type, &file.filename, &file.bytes) {
             Ok(parsed) => parsed,
             Err(err) => {
-                skipped.push(format!("{}: parse failed: {err}", file.relative_path));
-                continue;
+                let reason = format!("{}: parse failed: {err}", file.relative_path);
+                return Ok(Worked::Skipped(reason));
             }
         };
         let mut document = build_document(connector.config(), &file, &parsed);
         apply_detected_language(&mut document, &parsed.normalized_text);
-        let corpus_override = corpus_meta.apply(&mut document, &file.relative_path);
-        let default_cat = corpus_override
+        let manifest = corpus_meta.apply(&mut document, &file.relative_path);
+        let default_cat = manifest
             .as_ref()
             .map_or(connector.config().category.as_str(), |m| {
                 m.category.as_str()
             });
-        let default_tag = corpus_override
+        let default_tag = manifest
             .as_ref()
             .and_then(|m| m.tags.first().map(String::as_str))
             .unwrap_or(connector.config().default_tag.as_str());
-        let manual_locked = classifications.is_manual_locked(&document.id);
-        classifications.apply_during_sync_with_defaults(
-            &mut document,
-            default_cat,
-            default_tag,
-            &content_hash,
-        )?;
-        if let Some(meta) = corpus_override
-            && !manual_locked
-            && !classifications
-                .get(&document.id)
-                .is_some_and(|c| c.source == dok3_domain::ClassificationSource::Agent)
-        {
-            document.category = meta.category;
-            document.topic = meta.topic;
-            document.source = meta.source;
-            document.version = meta.version;
-            if let Some(summary) = meta.summary.as_deref().filter(|s| !s.trim().is_empty()) {
-                document.summary = summary.to_string();
-            }
-            for tag in &meta.tags {
-                let trimmed = tag.trim();
-                if !trimmed.is_empty()
-                    && !document
-                        .tags
-                        .iter()
-                        .any(|t| t.eq_ignore_ascii_case(trimmed))
-                {
-                    document.tags.push(trimmed.to_string());
-                }
-            }
-        }
-        let doc_id = document.id.clone();
-        seen_ids.insert(doc_id.as_str().to_string());
+        let rule = RuleClassifier::classify_with_defaults(&document, default_cat, default_tag);
+        Ok(Worked::Parsed(Box::new(ParsedFile {
+            document,
+            bytes: file.bytes,
+            content_hash,
+            manifest,
+            rule,
+        })))
+    };
 
-        let unchanged_content = store
-            .existing_content_hash(&doc_id)
-            .map_err(|err| err.to_string())?
-            .as_deref()
-            == Some(content_hash.as_str());
-        let bytes_opt = (!unchanged_content).then_some(file.bytes);
-        processed.insert(doc_id.as_str().to_string(), state);
-        batch_items.push((document, bytes_opt));
-        indexed += 1;
+    for files in listed.chunks(FILES_PER_BATCH) {
+        let mut batch_items: Vec<(Document, Option<Vec<u8>>)> = Vec::new();
+        for (file, worked) in files.iter().zip(in_parallel(files, work)) {
+            let id = file.document_id.as_str();
+            let mut state = |content_hash: String| ProcessedFile {
+                content_hash,
+                stamp: stamps.remove(id).flatten(),
+            };
+            let ParsedFile {
+                mut document,
+                bytes,
+                content_hash,
+                manifest,
+                rule,
+            } = match worked {
+                Ok(Worked::Parsed(parsed)) => *parsed,
+                Ok(Worked::Unchanged(doc, content_hash)) => {
+                    unchanged.push(doc);
+                    processed.insert(id.to_string(), state(content_hash));
+                    continue;
+                }
+                Ok(Worked::Skipped(reason)) => {
+                    skipped.push(reason);
+                    continue;
+                }
+                Ok(Worked::Gone) => continue,
+                Err(err) => return Ok(SourceScanOutcome::ScanFailed(err.to_string())),
+            };
+            let manual_locked = classifications.is_manual_locked(&document.id);
+            classifications.apply_during_sync_with_rule(&mut document, rule, &content_hash)?;
+            if let Some(meta) = manifest
+                && !manual_locked
+                && !classifications
+                    .get(&document.id)
+                    .is_some_and(|c| c.source == dok3_domain::ClassificationSource::Agent)
+            {
+                apply_manifest(&mut document, meta);
+            }
+            let unchanged_content = store
+                .existing_content_hash(&document.id)
+                .map_err(|err| err.to_string())?
+                .as_deref()
+                == Some(content_hash.as_str());
+            processed.insert(id.to_string(), state(content_hash));
+            batch_items.push((document, (!unchanged_content).then_some(bytes)));
+        }
+        store_scanned_batch(
+            batch_items,
+            store,
+            journal,
+            classifications,
+            synced_this_pass,
+        )?;
     }
 
     store
         .verify_originals(&unchanged, full)
         .map_err(|err| err.to_string())?;
-    store_scanned_batch(
-        batch_items,
-        store,
-        journal,
-        classifications,
-        synced_this_pass,
-    )?;
+    let indexed = processed.len();
+    let seen_ids = processed.keys().cloned().collect();
     classifications.set_processed(&source_id, basis, &known, processed)?;
 
     Ok(SourceScanOutcome::Scanned {
@@ -1949,6 +1966,47 @@ fn scan_and_store_source(
         skipped,
         seen_ids,
     })
+}
+
+/// Files that are read, parsed and stored together, which bounds the memory.
+const FILES_PER_BATCH: usize = 2000;
+
+/// What [`scan_and_store_source`] found out about a file before it is stored.
+enum Worked {
+    Parsed(Box<ParsedFile>),
+    Unchanged(DocumentRef, String),
+    Skipped(String),
+    Gone,
+}
+
+struct ParsedFile {
+    document: Document,
+    bytes: Vec<u8>,
+    content_hash: String,
+    manifest: Option<CorpusChapterMeta>,
+    rule: RuleOutput,
+}
+
+/// A manifest next to the files says more about a document than the rules.
+fn apply_manifest(document: &mut Document, meta: CorpusChapterMeta) {
+    document.category = meta.category;
+    document.topic = meta.topic;
+    document.source = meta.source;
+    document.version = meta.version;
+    if let Some(summary) = meta.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+        document.summary = summary.to_string();
+    }
+    for tag in &meta.tags {
+        let trimmed = tag.trim();
+        if !trimmed.is_empty()
+            && !document
+                .tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(trimmed))
+        {
+            document.tags.push(trimmed.to_string());
+        }
+    }
 }
 
 /// Upper bound on cursor pages per pass to guard against a non-advancing source.
@@ -2474,6 +2532,7 @@ fn allocate_generation_id(manager: &IndexManager<LocalGenerationBackend>, seq: u
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::{Connection, params};
     use std::fs;
     use std::sync::Arc;
 
@@ -2555,7 +2614,7 @@ mod tests {
         let (app1, report1) = build_persistent_app(source_root.path(), data_root.path());
         assert_eq!(report1.indexed, 2);
         assert!(data_root.path().join("storage/meta.db").is_file());
-        assert!(data_root.path().join("storage/objects").is_dir());
+        assert!(data_root.path().join("storage/originals.db").is_file());
         assert!(
             data_root
                 .path()
@@ -3931,11 +3990,20 @@ mod tests {
             .get_stored_document(&admin, &doc_id)
             .unwrap()
             .content_hash;
-        let obj_path = data_root.path().join("storage/objects").join(&hash);
-
-        fs::write(&obj_path, b"corrupted-by-fault").unwrap();
+        let db = Connection::open(data_root.path().join("storage/originals.db")).unwrap();
+        let tampered: Vec<u8> = b"corrupted-by-fault".to_vec();
+        let changed = db
+            .execute(
+                "UPDATE originals SET content = ?1 WHERE hash = ?2",
+                params![tampered, hash],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
         assert!(runtime.refresh().is_err());
-        assert_eq!(fs::read(&obj_path).unwrap(), b"corrupted-by-fault");
+        let after: Vec<u8> = db
+            .query_row("SELECT content FROM originals", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(after, tampered);
     }
 
     #[test]
