@@ -1,11 +1,12 @@
 //! Deterministic offline rule-based document classification and immutable-original storage.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use dok3_connectors::SourceConfig;
 use dok3_core::Dok3Error;
 use dok3_domain::{
     ALLOWED_CLASSIFICATION_CATEGORIES, ClassificationSource, Document, DocumentClassification,
@@ -15,6 +16,7 @@ use dok3_domain::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::corpus_meta::CorpusMetadataIndex;
 use crate::llm_classifier::OfflineLlmClassifier;
 use crate::persistence::{atomic_write_bytes, now_ms};
 
@@ -451,6 +453,19 @@ pub(crate) struct ClassificationStore {
     records: BTreeMap<String, DocumentClassification>,
     pending_index_sync: BTreeSet<String>,
     llm: Option<Arc<OfflineLlmClassifier>>,
+    /// Records changed in memory by a sync pass but not yet on disk.
+    unsaved: bool,
+    unsaved_audit: Vec<ClassificationAuditEntry>,
+    /// By source id: what this process has already worked through.
+    processed: HashMap<String, ProcessedSource>,
+}
+
+/// The files of a source whose documents are up to date, as document id to content
+/// hash. Holds only as long as everything else a document is made from stays equal.
+struct ProcessedSource {
+    config: SourceConfig,
+    corpus: CorpusMetadataIndex,
+    hashes: HashMap<String, String>,
 }
 
 impl ClassificationStore {
@@ -469,12 +484,48 @@ impl ClassificationStore {
             records: disk.records,
             pending_index_sync: disk.pending_index_sync,
             llm: None,
+            unsaved: false,
+            unsaved_audit: Vec::new(),
+            processed: HashMap::new(),
         })
     }
 
     pub(crate) fn with_llm_classifier(mut self, llm: Option<Arc<OfflineLlmClassifier>>) -> Self {
         self.llm = llm;
         self
+    }
+
+    /// Takes the files of a source that need no new pass if their content is unchanged.
+    /// The caller gives the new list back with [`Self::set_processed`] on success.
+    pub(crate) fn take_processed(
+        &mut self,
+        config: &SourceConfig,
+        corpus: &CorpusMetadataIndex,
+    ) -> HashMap<String, String> {
+        self.processed
+            .remove(config.source_id.as_str())
+            .filter(|known| known.config == *config && known.corpus == *corpus)
+            .map(|known| known.hashes)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn set_processed(
+        &mut self,
+        config: SourceConfig,
+        corpus: CorpusMetadataIndex,
+        hashes: HashMap<String, String>,
+    ) {
+        // A failed model call falls back to rules and is tried again on the next pass.
+        if self.llm.is_none() {
+            self.processed.insert(
+                config.source_id.as_str().to_string(),
+                ProcessedSource {
+                    config,
+                    corpus,
+                    hashes,
+                },
+            );
+        }
     }
 
     pub(crate) fn is_manual_locked(&self, id: &DocumentId) -> bool {
@@ -517,7 +568,7 @@ impl ClassificationStore {
     }
 
     /// Applies either existing manual classification (when `manual_locked`) or deterministic rule
-    /// classification to `doc` before storing it.
+    /// classification to `doc` before storing it, and saves the record.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn apply_during_sync(
         &mut self,
@@ -525,9 +576,12 @@ impl ClassificationStore {
         default_tag: &str,
         content_hash: &str,
     ) -> Result<(), String> {
-        self.apply_during_sync_with_defaults(doc, "guide", default_tag, content_hash)
+        self.apply_during_sync_with_defaults(doc, "guide", default_tag, content_hash)?;
+        self.flush()
     }
 
+    /// Like [`Self::apply_during_sync`], but the caller must [`Self::flush`] before it
+    /// stores the documents. Saving rewrites the whole file, so a pass does it once.
     pub(crate) fn apply_during_sync_with_defaults(
         &mut self,
         doc: &mut Document,
@@ -543,7 +597,7 @@ impl ClassificationStore {
                 let mut updated = existing;
                 updated.content_hash = content_hash.to_string();
                 updated.updated_at_ms = now_ms();
-                self.save_record(updated, "system", "sync_preserve_manual")?;
+                self.stage_record(updated, "sync_preserve_manual");
             }
             return Ok(());
         }
@@ -600,7 +654,7 @@ impl ClassificationStore {
                 updated_at_ms: now_ms(),
                 content_hash: content_hash.to_string(),
             };
-            self.save_record(next.clone(), "system", "rule_classify")?;
+            self.stage_record(next.clone(), "rule_classify");
             next
         };
         apply_classification_to_doc(doc, &record);
@@ -719,21 +773,35 @@ impl ClassificationStore {
         let mut next_records = self.records.clone();
         let mut next_pending = self.pending_index_sync.clone();
         let key = record.document_id.as_str().to_string();
+        for known in self.processed.values_mut() {
+            known.hashes.remove(&key);
+        }
         next_records.insert(key.clone(), record.clone());
         next_pending.insert(key);
         self.persist_state(&next_records, &next_pending)?;
         self.records = next_records;
         self.pending_index_sync = next_pending;
-        self.append_audit(&ClassificationAuditEntry {
-            timestamp_ms: record.updated_at_ms,
-            document_id: record.document_id.as_str().to_string(),
-            principal: principal.to_string(),
-            action: action.to_string(),
-            source: record.source,
-            manual_locked: record.manual_locked,
-            category: record.category.clone(),
-            content_hash: record.content_hash.clone(),
-        })?;
+        self.append_audit(&[audit_entry(&record, principal, action)])
+    }
+
+    fn stage_record(&mut self, record: DocumentClassification, action: &str) {
+        self.unsaved_audit
+            .push(audit_entry(&record, "system", action));
+        let key = record.document_id.as_str().to_string();
+        self.pending_index_sync.insert(key.clone());
+        self.records.insert(key, record);
+        self.unsaved = true;
+    }
+
+    /// Makes staged records durable. After an error they stay staged for the next call.
+    pub(crate) fn flush(&mut self) -> Result<(), String> {
+        if !self.unsaved {
+            return Ok(());
+        }
+        self.persist_state(&self.records, &self.pending_index_sync)?;
+        self.append_audit(&self.unsaved_audit)?;
+        self.unsaved_audit.clear();
+        self.unsaved = false;
         Ok(())
     }
 
@@ -751,25 +819,45 @@ impl ClassificationStore {
         atomic_write_bytes(&self.path, &bytes)
     }
 
-    fn append_audit(&self, entry: &ClassificationAuditEntry) -> Result<(), String> {
+    fn append_audit(&self, entries: &[ClassificationAuditEntry]) -> Result<(), String> {
         if let Some(parent) = self.audit_path.parent() {
             fs::create_dir_all(parent).map_err(|err| {
                 format!("failed to create audit dir '{}': {err}", parent.display())
             })?;
         }
-        let mut line = serde_json::to_vec(entry)
-            .map_err(|err| format!("failed to serialize classification audit: {err}"))?;
-        line.push(b'\n');
+        let mut lines = Vec::new();
+        for entry in entries {
+            serde_json::to_writer(&mut lines, entry)
+                .map_err(|err| format!("failed to serialize classification audit: {err}"))?;
+            lines.push(b'\n');
+        }
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.audit_path)
             .map_err(|err| format!("failed to open {}: {err}", self.audit_path.display()))?;
-        file.write_all(&line)
+        file.write_all(&lines)
             .map_err(|err| format!("failed to write {}: {err}", self.audit_path.display()))?;
         file.sync_all()
             .map_err(|err| format!("failed to sync {}: {err}", self.audit_path.display()))?;
         Ok(())
+    }
+}
+
+fn audit_entry(
+    record: &DocumentClassification,
+    principal: &str,
+    action: &str,
+) -> ClassificationAuditEntry {
+    ClassificationAuditEntry {
+        timestamp_ms: record.updated_at_ms,
+        document_id: record.document_id.as_str().to_string(),
+        principal: principal.to_string(),
+        action: action.to_string(),
+        source: record.source,
+        manual_locked: record.manual_locked,
+        category: record.category.clone(),
+        content_hash: record.content_hash.clone(),
     }
 }
 

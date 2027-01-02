@@ -99,6 +99,32 @@ impl FileChangeJournal {
         Ok(Sequence::new(state.last))
     }
 
+    /// Appends many events in one transaction: either all are recorded or none.
+    pub fn append_all(&self, changes: Vec<ChangeEvent>) -> Result<(), Dok3Error> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.lock_state()?;
+        if !state.dir_synced {
+            sync_dir(&self.root)?;
+            state.dir_synced = true;
+        }
+        let conn = crate::meta_db::open_meta_db(&self.root)?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| Dok3Error::Storage(format!("begin journal tx: {e}")))?;
+        let mut last = state.last;
+        for mut change in changes {
+            last += 1;
+            change.sequence = Sequence::new(last);
+            insert_event_db(&tx, &change)?;
+        }
+        tx.commit()
+            .map_err(|e| Dok3Error::Storage(format!("commit journal: {e}")))?;
+        state.last = last;
+        Ok(())
+    }
+
     fn append_with_hooks<S, I>(
         &self,
         mut change: ChangeEvent,

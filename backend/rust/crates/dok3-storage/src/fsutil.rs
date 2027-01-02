@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -158,5 +158,133 @@ pub(crate) fn atomic_write_if_absent(path: &Path, bytes: &[u8]) -> Result<bool, 
             let _ = fs::remove_file(&tmp);
             Err(storage_err("link immutable object", err))
         }
+    }
+}
+
+/// Files written between two flushes by [`write_new_objects`].
+const OBJECT_BATCH: usize = 1024;
+const OBJECT_WRITERS: usize = 8;
+
+/// Creates many immutable files in `dir`, flushing per batch instead of per file.
+/// Returns, per item, whether the file was created (`false`: the name was taken).
+///
+/// Contents are durable before any final name appears, as in [`atomic_write_if_absent`].
+pub(crate) fn write_new_objects(
+    dir: &Path,
+    items: &[(String, &[u8])],
+) -> Result<Vec<bool>, Dok3Error> {
+    fs::create_dir_all(dir).map_err(|e| storage_err("create dir", e))?;
+    let mut created = Vec::with_capacity(items.len());
+    for batch in items.chunks(OBJECT_BATCH) {
+        let mut temps: Vec<Option<PathBuf>> = vec![None; batch.len()];
+        let result = write_object_batch(dir, batch, &mut temps, &mut created);
+        for tmp in temps.iter().flatten() {
+            let _ = fs::remove_file(tmp);
+        }
+        result?;
+    }
+    Ok(created)
+}
+
+fn write_object_batch(
+    dir: &Path,
+    batch: &[(String, &[u8])],
+    temps: &mut [Option<PathBuf>],
+    created: &mut Vec<bool>,
+) -> Result<(), Dok3Error> {
+    let share = batch.len().div_ceil(OBJECT_WRITERS);
+    thread::scope(|scope| {
+        let writers: Vec<_> = batch
+            .chunks(share)
+            .zip(temps.chunks_mut(share))
+            .map(|(items, temps)| {
+                scope.spawn(move || {
+                    for ((name, bytes), slot) in items.iter().zip(temps) {
+                        if dir.join(name).exists() {
+                            continue;
+                        }
+                        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let tmp = dir.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+                        let mut file =
+                            File::create(&tmp).map_err(|e| storage_err("create temp", e))?;
+                        *slot = Some(tmp);
+                        file.write_all(bytes)
+                            .map_err(|e| storage_err("write temp", e))?;
+                        sync_contents(&file)?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        writers.into_iter().try_for_each(|writer| {
+            writer
+                .join()
+                .map_err(|_| Dok3Error::Internal("object writer panicked".into()))?
+        })
+    })?;
+
+    if temps.iter().all(Option::is_none) {
+        created.resize(created.len() + batch.len(), false);
+        return Ok(());
+    }
+    // macOS: `sync_contents` only reached the drive cache; this empties it.
+    #[cfg(target_os = "macos")]
+    sync_dir(dir)?;
+    for ((name, _), tmp) in batch.iter().zip(temps.iter()) {
+        let Some(tmp) = tmp else {
+            created.push(false);
+            continue;
+        };
+        match fs::hard_link(tmp, dir.join(name)) {
+            Ok(()) => created.push(true),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => created.push(false),
+            Err(err) => return Err(storage_err("link immutable object", err)),
+        }
+    }
+    sync_dir(dir)
+}
+
+/// Hands the file to the drive. `File::sync_all` on macOS also empties the
+/// drive cache, which takes milliseconds per call; the batch does that once.
+fn sync_contents(file: &File) -> Result<(), Dok3Error> {
+    #[cfg(target_os = "macos")]
+    return rustix::fs::fsync(file).map_err(|e| storage_err("fsync temp", e));
+    #[cfg(not(target_os = "macos"))]
+    file.sync_all().map_err(|e| storage_err("fsync temp", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_new_objects_creates_keeps_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("dok3-objects-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("taken"), b"old").unwrap();
+        let bodies: Vec<String> = (0..OBJECT_BATCH + 3).map(|i| format!("body {i}")).collect();
+        let mut items: Vec<(String, &[u8])> = vec![("taken".into(), b"new")];
+        items.extend(
+            bodies
+                .iter()
+                .enumerate()
+                .map(|(i, body)| (format!("o{i}"), body.as_bytes())),
+        );
+        items.push(("o0".into(), b"body 0"));
+
+        let created = write_new_objects(&dir, &items).unwrap();
+        assert_eq!(created.len(), items.len());
+        assert!(!created[0] && !created[items.len() - 1]);
+        assert!(created[1..items.len() - 1].iter().all(|c| *c));
+        assert_eq!(fs::read(dir.join("taken")).unwrap(), b"old");
+        for (i, body) in bodies.iter().enumerate() {
+            assert_eq!(
+                fs::read(dir.join(format!("o{i}"))).unwrap(),
+                body.as_bytes()
+            );
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), bodies.len() + 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

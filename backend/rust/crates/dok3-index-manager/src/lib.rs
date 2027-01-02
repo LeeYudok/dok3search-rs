@@ -257,6 +257,10 @@ impl<B: GenerationBackend> IndexManager<B> {
         })
     }
 
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
     pub fn state(&self) -> &DurableState {
         &self.state
     }
