@@ -104,7 +104,7 @@ impl VcsCommandRunner for MockSvnRunner {
 
 #[test]
 fn svn_connector_parses_diff_summarize_and_deletes() {
-    let dir = TempDir::new("git");
+    let dir = TempDir::new("svn");
     let cfg =
         SourceConfig::supported_document_defaults(SourceId::new("svn-src"), "SVN Repo", dir.path());
     let conn = SvnConnector::with_runner(cfg, MockSvnRunner);
