@@ -4,7 +4,7 @@ use std::sync::Arc;
 use dok3_core::Dok3Error;
 use dok3_domain::{
     AclScope, Document, DocumentId, DocumentSection, Principal, RevisionId, SearchFilters,
-    SearchRequest, SectionId, SectionReadRequest, SourceId,
+    SearchPort, SearchRequest, SectionId, SectionReadRequest, SourceId,
 };
 use dok3_search::{InMemorySearchRepository, SearchService};
 
@@ -311,4 +311,47 @@ fn unspaced_korean_compound_finds_design_review_doc() {
             .map(|h| h.document_id.as_str())
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn in_memory_search_honors_quoted_phrases() {
+    let docs = vec![
+        make_doc(
+            "row",
+            "a",
+            "manual",
+            AclScope::Public,
+            "the Default value here",
+        ),
+        make_doc(
+            "apart",
+            "b",
+            "manual",
+            AclScope::Public,
+            "default or no value",
+        ),
+        make_doc(
+            "korean",
+            "c",
+            "manual",
+            AclScope::Public,
+            "서버는 연결 풀을 만든다",
+        ),
+    ];
+    let repo = InMemorySearchRepository::new(docs, Vec::new());
+    let found = |query: &str| {
+        let request = SearchRequest {
+            query: query.to_string(),
+            ..SearchRequest::default()
+        };
+        repo.search(&Principal::anonymous_public(), &request)
+            .unwrap()
+            .hits
+            .iter()
+            .map(|hit| hit.document_id.as_str().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(found(r#""default value""#), ["row"]);
+    assert_eq!(found("default value").len(), 2);
+    assert_eq!(found(r#""연결 풀""#), ["korean"]);
 }

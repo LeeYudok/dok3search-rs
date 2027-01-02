@@ -423,6 +423,15 @@ fn parse_query_operators_and_recommendations_work() {
     assert_eq!(ops.ext_terms, vec!["ts"]);
     assert_eq!(ops.symbol_terms, vec!["toarraybuffer", "kordocerror"]);
     assert_eq!(ops.free_query, "path: table");
+    assert!(ops.phrases.is_empty());
+
+    let ops = dok3_domain::parse_query_operators(
+        r#"pool "max wait" ext:md " " "path:a b"size "open end"#,
+    );
+    assert_eq!(ops.phrases, vec!["max wait", "path:a b"]);
+    assert_eq!(ops.ext_terms, vec!["md"]);
+    assert!(ops.path_terms.is_empty());
+    assert_eq!(ops.free_query, r#"pool size "open end"#);
 
     let public = Principal::anonymous_public();
     let docs = [

@@ -168,22 +168,42 @@ pub struct SearchHit {
     pub score: f32,
 }
 
-/// Inline search query operators (`path:`, `ext:`, `sym:` / `symbol:`) extracted from raw queries.
+/// Inline search query operators (`path:`, `ext:`, `sym:` / `symbol:`, `"quoted phrase"`)
+/// extracted from raw queries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedQueryOperators {
     pub free_query: String,
     pub path_terms: Vec<String>,
     pub ext_terms: Vec<String>,
     pub symbol_terms: Vec<String>,
+    /// Text between balanced double quotes. A document must contain its words in a row.
+    pub phrases: Vec<String>,
 }
 
-/// Extracts `path:<term>`, `ext:<ext>`, and `sym:<symbol>` operators from `raw`,
-/// leaving all remaining tokens in `free_query`.
+/// Extracts quoted phrases and `path:<term>`, `ext:<ext>`, and `sym:<symbol>` operators
+/// from `raw`, leaving all remaining tokens in `free_query`. Operators inside quotes are
+/// plain text, and a quote without a partner is left alone.
 #[must_use]
 pub fn parse_query_operators(raw: &str) -> ParsedQueryOperators {
     let mut out = ParsedQueryOperators::default();
+    let mut unquoted = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some((before, quoted)) = rest.split_once('"') {
+        let Some((phrase, after)) = quoted.split_once('"') else {
+            break;
+        };
+        unquoted.push_str(before);
+        unquoted.push(' ');
+        let phrase = phrase.trim();
+        if !phrase.is_empty() {
+            out.phrases.push(phrase.to_string());
+        }
+        rest = after;
+    }
+    unquoted.push_str(rest);
+
     let mut free = Vec::new();
-    for token in raw.split_whitespace() {
+    for token in unquoted.split_whitespace() {
         let lower = token.to_ascii_lowercase();
         if let Some(val) = lower.strip_prefix("path:") {
             let clean = val.trim_matches(|c: char| c == '/' || c == '\\');

@@ -1114,3 +1114,105 @@ fn lookup_files_respects_acl_and_empty_request() {
         .unwrap();
     assert!(empty.files.is_empty() && empty.unmatched.is_empty());
 }
+
+#[test]
+fn quoted_phrases_match_words_in_a_row_only() {
+    let index = TantivyIndex::create_in_ram(GenerationId::new("gen-phrase")).unwrap();
+    let public = Principal::anonymous_public();
+    let filler = "Unrelated opening words. ".repeat(20);
+    let docs = [
+        ("row", format!("{filler}Set the Default  value of a pool.")),
+        (
+            "hyphen",
+            "A default-value, written with a hyphen.".to_string(),
+        ),
+        (
+            "parts",
+            "myDefault value, default valueOf, a myDefault valueOf".to_string(),
+        ),
+        ("camel", "Read defaultValue from the element.".to_string()),
+        (
+            "apart",
+            "The default is used when no value is given.".to_string(),
+        ),
+        ("reverse", "Each value default applies.".to_string()),
+        ("korean", "서버는 연결 풀을 먼저 만든다.".to_string()),
+    ];
+    for (id, body) in &docs {
+        index
+            .upsert_document(&sample_doc(
+                id,
+                id,
+                "",
+                body,
+                "manual",
+                "en",
+                "src",
+                "tag",
+                AclScope::Public,
+            ))
+            .unwrap();
+    }
+    let mut headings = sample_doc(
+        "headings",
+        "headings",
+        "",
+        "text",
+        "manual",
+        "en",
+        "src",
+        "tag",
+        AclScope::Public,
+    );
+    let mut second = headings.sections[0].clone();
+    headings.sections[0].heading = "Set default".into();
+    second.heading = "Value types".into();
+    headings.sections.push(second);
+    index.upsert_document(&headings).unwrap();
+    index.commit_and_reload(None).unwrap();
+
+    let ids = |query: &str, mode: dok3_domain::SearchMode| {
+        let request = SearchRequest {
+            query: query.to_string(),
+            search_mode: mode,
+            ..SearchRequest::default()
+        };
+        let response = index.search(&public, &request).unwrap();
+        let mut ids: Vec<String> = response
+            .hits
+            .iter()
+            .map(|hit| hit.document_id.as_str().to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let keyword = |query: &str| ids(query, dok3_domain::SearchMode::Keyword);
+
+    assert_eq!(keyword(r#""default value""#), ["hyphen", "row"]);
+    assert_eq!(keyword(r#""DEFAULT VALUE" pool"#), ["row"]);
+    assert_eq!(keyword(r#""default value" "written with""#), ["hyphen"]);
+    assert_eq!(keyword(r#""defaultValue""#), ["camel"]);
+    assert_eq!(keyword(r#""연결 풀""#), ["korean"]);
+    // The analyzer also indexes 서버 for 서버는, at the same position.
+    assert_eq!(keyword(r#""서버 연결""#), ["korean"]);
+    assert!(keyword(r#""서버 풀""#).is_empty());
+    // A typo is not corrected inside quotes, and quotes around nothing find nothing.
+    assert!(keyword(r#""defaut value""#).is_empty());
+    assert!(keyword(r#""--""#).is_empty());
+    assert!(keyword("default value").len() > 2);
+    for mode in [
+        dok3_domain::SearchMode::Hybrid,
+        dok3_domain::SearchMode::Semantic,
+    ] {
+        let found = ids(r#""default value""#, mode);
+        assert!(
+            found.iter().all(|id| id == "row" || id == "hyphen"),
+            "{found:?}"
+        );
+    }
+
+    let response = search(&index, &public, r#""default  value" pool"#);
+    assert_eq!(response.hits.len(), 1);
+    let response = search(&index, &public, r#""of a pool""#);
+    assert!(response.hits[0].snippet.contains("of a pool"));
+}
