@@ -15,7 +15,7 @@ use tantivy::{Index, TantivyDocument};
 use crate::tokenizer::{GramTokenizer, TextTokenizer};
 
 /// Increment when index field definitions or tokenizers change incompatibly.
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 /// Tokenizer name for general words and code identifier segments.
 pub const TOKENIZER_TEXT: &str = "dok3_text_v2";
 /// Tokenizer name for 2-3 character n-gram partial matching.
@@ -216,14 +216,11 @@ pub(crate) fn to_tantivy_document(
         }
     }
 
-    let symbols_combined = doc
-        .sections
-        .iter()
-        .map(|s| s.heading.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if !symbols_combined.trim().is_empty() {
-        tv.add_text(fields.symbols, &symbols_combined);
+    // One value per heading, so that no phrase spans two of them.
+    for section in &doc.sections {
+        if !section.heading.trim().is_empty() {
+            tv.add_text(fields.symbols, &section.heading);
+        }
     }
 
     let raw_path = doc

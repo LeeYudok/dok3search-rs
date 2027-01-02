@@ -5,7 +5,7 @@ use std::path::Path;
 
 use dok3_analyzer::{
     SectionCandidate, cosine_similarity, embed_text, expand_synonyms, extract_chosung,
-    is_chosung_query, select_matched_section_id,
+    is_chosung_query, select_matched_section_id, word_spans,
 };
 use dok3_core::Dok3Error;
 use dok3_domain::{
@@ -14,6 +14,7 @@ use dok3_domain::{
     RecommendedTerm, SearchHit, SearchMode, SearchPort, SearchRequest, SearchResponse,
     SearchSnapshotMeta, SearchSort, SectionCitation, SectionReadRequest, SectionReadResponse,
     SectionSummary, Sequence, TopicCount, build_corpus_catalog, build_recommended_terms,
+    parse_query_operators,
 };
 
 use crate::seed::load_seed_dataset;
@@ -137,7 +138,19 @@ impl SearchPort for InMemorySearchRepository {
     ) -> Result<SearchResponse, Dok3Error> {
         let req = req.clone().normalized();
         let query_trimmed = req.query.trim().to_string();
-        let query_lower = query_trimmed.to_lowercase();
+        let phrases: Vec<Vec<String>> = if req.search_mode == SearchMode::Ident {
+            Vec::new()
+        } else {
+            parse_query_operators(&query_trimmed)
+                .phrases
+                .iter()
+                .map(|phrase| lower_words(phrase))
+                .collect()
+        };
+        let mut query_lower = query_trimmed.to_lowercase();
+        if !phrases.is_empty() {
+            query_lower = query_lower.replace('"', "");
+        }
         let terms: Vec<String> = query_lower
             .split_whitespace()
             .filter(|t| !t.is_empty())
@@ -216,6 +229,15 @@ impl SearchPort for InMemorySearchRepository {
                         score: 1.0,
                     });
                 }
+                continue;
+            }
+
+            if !phrases.is_empty()
+                && !self
+                    .authorized_variants(doc, &effective_scopes)
+                    .into_iter()
+                    .any(|variant| contains_phrases(variant, &phrases))
+            {
                 continue;
             }
 
@@ -628,6 +650,40 @@ impl DocumentStorePort for InMemorySearchRepository {
             limit,
         ))
     }
+}
+
+fn lower_words(text: &str) -> Vec<String> {
+    word_spans(text)
+        .map(|(_, _, word)| word.to_lowercase())
+        .collect()
+}
+
+/// A phrase that ends in Hangul may continue with a particle, as in the index.
+fn matches_phrase(run: &[String], phrase: &[String]) -> bool {
+    let (Some((run_last, run)), Some((last, phrase))) = (run.split_last(), phrase.split_last())
+    else {
+        return false;
+    };
+    let open_end = last.ends_with(|ch| ('가'..='힣').contains(&ch));
+    run == phrase && (run_last == last || open_end && run_last.starts_with(last.as_str()))
+}
+
+/// Whether the words of each phrase stand in a row in one of the document's texts.
+fn contains_phrases(doc: &Document, phrases: &[Vec<String>]) -> bool {
+    let texts: Vec<Vec<String>> = [doc.title.as_str(), &doc.summary, &doc.body]
+        .into_iter()
+        .chain(doc.markdown.as_deref())
+        .chain(doc.sections.iter().map(|section| section.heading.as_str()))
+        .map(lower_words)
+        .collect();
+    phrases.iter().all(|phrase| {
+        !phrase.is_empty()
+            && texts.iter().any(|words| {
+                words
+                    .windows(phrase.len())
+                    .any(|run| matches_phrase(run, phrase))
+            })
+    })
 }
 
 fn score_variant(doc: &Document, query_lower: &str, terms: &[String], fuzzy: bool) -> Option<f32> {

@@ -20,7 +20,8 @@ use dok3_domain::{
 use tantivy::collector::{Count, TopDocs};
 use tantivy::directory::MmapDirectory;
 use tantivy::query::{
-    AllQuery, BooleanQuery, BoostQuery, EmptyQuery, FuzzyTermQuery, Occur, Query, TermQuery,
+    AllQuery, BooleanQuery, BoostQuery, EmptyQuery, FuzzyTermQuery, Occur, PhrasePrefixQuery,
+    PhraseQuery, Query, TermQuery,
 };
 use tantivy::schema::{IndexRecordOption, Schema};
 use tantivy::{
@@ -31,6 +32,7 @@ use crate::schema::{
     IndexFields, SCHEMA_VERSION, StoredHitMeta, build_schema, is_identifier_char, read_stored_str,
     register_tokenizers, to_tantivy_document,
 };
+use crate::tokenizer::WORD_STRIDE;
 
 /// Memory before the writer cuts a segment. Every segment costs several flushes and
 /// later merges, so a small value makes a full build slow.
@@ -39,6 +41,9 @@ const WRITER_HEAP_BYTES: usize = 128_000_000;
 /// Tantivy's own files next to the segments.
 const META_FILE: &str = "meta.json";
 const MANAGED_FILE: &str = ".managed.json";
+
+/// How many words an open-ended phrase may end in.
+const MAX_PHRASE_ENDINGS: u32 = 1024;
 
 type QueryClause = (Occur, Box<dyn Query>);
 
@@ -448,6 +453,11 @@ impl TantivyIndex {
             }
         }
 
+        for phrase in &ops.phrases {
+            has_operator = true;
+            clauses.push((Occur::Must, self.build_phrase_query(phrase)));
+        }
+
         if !include_text_query || ops.free_query.is_empty() {
             if !has_operator {
                 clauses.push((Occur::Must, Box::new(AllQuery)));
@@ -586,6 +596,58 @@ impl TantivyIndex {
             Box::new(BooleanQuery::union(alternatives)),
             Box::new(snippet),
         )
+    }
+
+    /// Matches documents with the words of `phrase` in a row in one field. Case and
+    /// punctuation between the words do not count. Korean particles are written onto the
+    /// word, so a phrase that ends in Hangul may continue: "연결 풀" matches "연결 풀을".
+    fn build_phrase_query(&self, phrase: &str) -> Box<dyn Query> {
+        let words: Vec<String> = word_spans(phrase)
+            .filter_map(|(_, _, word)| {
+                let analyzed = analyze_text(
+                    word,
+                    AnalyzeOptions {
+                        split_identifiers: true,
+                        char_ngrams: false,
+                    },
+                );
+                analyzed.terms.into_iter().next()
+            })
+            .collect();
+        match words.as_slice() {
+            [] => return Box::new(EmptyQuery),
+            [word] => return self.build_term_query(word),
+            _ => {}
+        }
+        let open_end = words
+            .last()
+            .and_then(|word| word.chars().next_back())
+            .is_some_and(|ch| ('가'..='힣').contains(&ch));
+        let fields = [
+            (self.fields.symbols, 3.5),
+            (self.fields.title, 3.0),
+            (self.fields.summary, 1.5),
+            (self.fields.body, 1.0),
+        ];
+        let matches = fields
+            .into_iter()
+            .map(|(field, boost)| {
+                let terms = words
+                    .iter()
+                    .enumerate()
+                    .map(|(i, word)| (i * WORD_STRIDE, Term::from_field_text(field, word)))
+                    .collect();
+                let query: Box<dyn Query> = if open_end {
+                    let mut query = PhrasePrefixQuery::new_with_offset(terms);
+                    query.set_max_expansions(MAX_PHRASE_ENDINGS);
+                    Box::new(query)
+                } else {
+                    Box::new(PhraseQuery::new_with_offset(terms))
+                };
+                Box::new(BoostQuery::new(query, boost)) as Box<dyn Query>
+            })
+            .collect();
+        Box::new(BooleanQuery::union(matches))
     }
 
     fn build_term_query(&self, term: &str) -> Box<dyn Query> {
@@ -895,8 +957,17 @@ impl SearchPort for TantivyIndex {
             || req.search_mode != SearchMode::Keyword;
 
         let limit = req.limit;
+        // Sections and snippets are picked by the text itself, phrases first.
+        let phrases = dok3_domain::parse_query_operators(&query_trimmed).phrases;
+        let shown_query = if phrases.is_empty() {
+            query_trimmed.clone()
+        } else {
+            query_trimmed.replace('"', "")
+        };
         let snippet_terms = if req.include_snippets && !query_trimmed.is_empty() {
-            precompute_snippet_terms(&query_trimmed)
+            let mut terms: Vec<String> = phrases.iter().map(|p| p.to_lowercase()).collect();
+            terms.extend(precompute_snippet_terms(&shown_query));
+            terms
         } else {
             Vec::new()
         };
@@ -932,7 +1003,7 @@ impl SearchPort for TantivyIndex {
                 let hits = self.load_hits(
                     &searcher,
                     top_docs,
-                    &query_trimmed,
+                    &shown_query,
                     req.include_snippets,
                     &snippet_terms,
                 )?;
@@ -966,7 +1037,7 @@ impl SearchPort for TantivyIndex {
                 let mut all_hits = self.load_hits(
                     &searcher,
                     candidate_docs,
-                    &query_trimmed,
+                    &shown_query,
                     req.include_snippets,
                     &snippet_terms,
                 )?;
